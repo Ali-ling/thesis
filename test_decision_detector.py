@@ -155,6 +155,12 @@ class DecisionChangeDetectorTest(unittest.TestCase):
         self.assertLessEqual(result.impact_ci_lower, result.impact)
         self.assertGreaterEqual(result.impact_ci_upper, result.impact)
         self.assertTrue(np.isfinite(result.bootstrap_impacts).all())
+        self.assertGreaterEqual(result.point_time_seconds, 0.0)
+        self.assertGreaterEqual(result.bootstrap_time_seconds, 0.0)
+        self.assertAlmostEqual(
+            result.total_time_seconds,
+            result.point_time_seconds + result.bootstrap_time_seconds,
+        )
 
 
 if __name__ == "__main__":

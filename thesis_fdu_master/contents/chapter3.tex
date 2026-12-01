@@ -1,0 +1,239 @@
+% !TEX root = ../main.tex
+
+\chapter{决策相关变化检验与更新调度方法}\label{chap:method}
+
+\section{时变马尔可夫决策过程}
+
+设时刻 $t$ 的环境为
+\[
+M_t=(\mathcal S,\mathcal A,P_t,R_t,\gamma),
+\]
+其中 $\mathcal S$ 为状态空间，$\mathcal A$ 为动作空间，$P_t(s'\mid s,a)$ 为状态转移概率，$R_t(s,a)$ 为即时奖励，$\gamma\in[0,1)$ 为折扣因子\cite{suttonbarto2018}。策略 $\pi_t(a\mid s)$ 与环境持续交互，产生状态、动作、奖励和下一状态序列。
+
+本文不要求已知变化时点，也不假设变化一定是突变。检测时点由滚动窗口构造，每个窗口仅要求在内部可近似视为局部平稳。记当前监测时点为 $t$，参考窗口和近期窗口分别为
+\[
+W_{\mathrm{ref}}(t)=[t-2H,t-H),\qquad
+W_{\mathrm{rec}}(t)=[t-H,t),
+\]
+其中 $H$ 为窗口长度。两个窗口相邻且等长，使比较目标集中于最近阶段相对前一阶段的变化，而不是始终与训练初期比较。该设计可以处理多次变化和环境恢复，但参考窗口也可能包含前一次变化后的数据。
+
+\section{动作价值、最优价值与状态价值}
+
+对固定策略 $\pi$，动作价值定义为
+\[
+Q^\pi(s,a)=\E_\pi\left[
+\sum_{k=0}^{\infty}\gamma^k r_{t+k}
+\mid s_t=s,a_t=a
+\right].
+\]
+策略梯度方法通过状态访问分布和动作价值估计优化参数化策略\cite{sutton2000}。本文不直接使用该估计器，但状态占用加权思想与策略梯度中按行为分布聚合状态贡献的做法一致。
+
+最优动作价值满足 Bellman 最优方程
+\[
+Q^*(s,a)=R(s,a)+\gamma\sum_{s'}P(s'\mid s,a)\max_{a'}Q^*(s',a').
+\]
+在已知环境的有限状态实验中，可以直接通过值迭代计算真实 $Q_t^*$，并得到真实最优动作
+\[
+a_t^*(s)=\argmax_a Q_t^*(s,a).
+\]
+真实动作翻转集合为
+\[
+\mathcal F_t^*=\left\{s\in\mathcal S:
+a_{\mathrm{ref}}^*(s)\neq a_{\mathrm{rec}}^*(s)\right\}.
+\]
+该真值只用于评价，不输入策略或检测器。
+
+critic 网络输出 $\widehat V(s)$ 是状态价值估计，满足对最优策略的 $\widehat V(s)\approx\max_a Q^*(s,a)$，或对当前策略近似 $V^\pi(s)$，具体取决于训练目标。它不是动作价值矩阵，不能替代 $Q(s,a)$。
+
+本文的窗口检测器通过轨迹估计 $R,P$ 并执行值迭代得到 $\widehat Q$；critic 只用于 PPO 训练及可塑性扩展。严格区分 $Q^*$、$Q^\pi$ 与 $\widehat V$ 可以避免将一步奖励加后续价值误写为完整动作价值。
+
+\section{窗口经验模型与价值估计}
+
+对任意窗口 $W$，记 $N_W(s,a)$ 为状态动作对访问次数，$N_W(s,a,s')$ 为相应后续状态次数。经验奖励和经验转移为
+\[
+\widehat R_W(s,a)=\frac{1}{N_W(s,a)}
+\sum_{i\in W:s_i=s,a_i=a}r_i,
+\qquad
+\widehat P_W(s'\mid s,a)=\frac{N_W(s,a,s')}{N_W(s,a)}.
+\]
+当 $N_W(s,a)$ 低于最小访问次数时，该状态动作对不参与确定性翻转判断，而计入未决质量。对有限状态实验，使用同步值迭代
+\[
+Q_W^{(m+1)}(s,a)=
+\widehat R_W(s,a)+\gamma\sum_{s'}
+\widehat P_W(s'\mid s,a)\max_{a'}Q_W^{(m)}(s',a'),
+\]
+直到相邻迭代最大差小于收敛容差。
+
+窗口模型假设窗口内部奖励和转移近似平稳，并假设状态动作对具有足够覆盖。若窗口跨越变化点，估计量是变化前后机制的混合；若某状态动作对很少出现，经验概率方差会很大。本文通过固定窗口、最小访问次数和未决机制显式处理这两个问题，而不把窗口估计解释为无限精度真值。
+
+\section{最优动作翻转与决策影响比例}
+
+对状态 $s$，定义动作翻转指示
+\[
+F_s=\Ind\left[
+\argmax_a\widehat Q_{W_{\mathrm{rec}}}(s,a)
+\neq
+\argmax_a\widehat Q_{W_{\mathrm{ref}}}(s,a)
+\right].
+\]
+若两个动作价值差小于平局容差，或状态动作覆盖不足，则 $F_s$ 记为未决，而不是直接取零或一。当前策略在近期窗口中的经验状态占用为
+\[
+\widehat d_t^\pi(s)=
+\frac{N_t(s)}{\sum_{s'\in\mathcal S}N_t(s')}.
+\]
+决策影响比例估计定义为
+\begin{equation}\label{eq:decision-impact}
+\widehat I_t=\sum_{s\in\mathcal S}\widehat d_t^\pi(s)F_s.
+\end{equation}
+在连续或高维状态空间中，可写为
+\[
+I_t=\Pr_{s\sim d_t^\pi}\left[
+\argmax_a Q_{\mathrm{rec}}(s,a)
+\neq\argmax_a Q_{\mathrm{ref}}(s,a)
+\right].
+\]
+
+式~\eqref{eq:decision-impact} 与仅比较奖励均值有三点区别。第一，它使用动作价值而非即时奖励，因此能反映转移变化对长期收益的影响。第二，它比较动作排序而非价值水平，统一奖励平移通常不会改变最优动作。第三，它按当前策略状态占用加权，避免把策略几乎不会访问的局部状态变化等同为高影响变化。
+
+设未决状态占用质量为 $u_t$，则 $\widehat I_t+u_t\le1$。若 $u_t$ 超过预设上限，该窗口不能被解释为“没有变化”，而应解释为“在当前数据覆盖下无法可靠判断”。这一点在高曝光稀疏或动作反馈接近的真实推荐数据中尤其重要。
+
+\section{平局处理与观测不确定性}
+
+为减少近似并列动作造成的伪翻转，定义排序边际
+\[
+\Delta_W(s)=
+\max_a Q_W(s,a)-
+\max_{a'\neq a_W^*(s)}Q_W(s,a').
+\]
+若 $\Delta_W(s)<\varepsilon_Q$，状态 $s$ 被标记为平局。有限状态实验使用冻结阈值 $\varepsilon_Q=0.08$；真实 KuaiRand 应用根据长播率边际使用 $0.005$ 的排序间隔。阈值不同源于奖励单位和反馈方差不同，而不是采用统一“真实尺度”。
+
+置信区间用于第二层控制。通过 bootstrap 重抽样轨迹并重新估计窗口模型和 $I_t$。若大量重抽样中动作排序不稳定，$I_t$ 区间会变宽，未决质量也可能上升。系统不会用一个宽区间中间值触发强更新。
+
+\section{决策影响的区块自助法}
+
+强化学习轨迹存在时间依赖，不能把交互步视为独立同分布样本。移动区块自助法以连续区块为基本重抽样单位，保留局部时间依赖\cite{kunsch1989}。设区块长度为 $b$，第 $r$ 次 bootstrap 按区块有放回抽样，得到伪序列
+\[
+\mathcal D_t^{(r)}=
+\left(B_{i_1}^{(r)},B_{i_2}^{(r)},\ldots,B_{i_m}^{(r)}\right).
+\]
+在伪序列上重新估计经验奖励、经验转移、两个窗口的 $\widehat Q$ 和决策影响，得到
+\[
+\widehat I_t^{(1)},\ldots,\widehat I_t^{(B)}.
+\]
+令 $\alpha$ 为显著性水平，95\% 区间下界和上界为
+\[
+L_t=Q_{\alpha/2}\left(\widehat I_t^{(1)},\ldots,\widehat I_t^{(B)}\right),
+\qquad
+U_t=Q_{1-\alpha/2}\left(\widehat I_t^{(1)},\ldots,\widehat I_t^{(B)}\right).
+\]
+一般 bootstrap 理论可参见 Efron 与 Tibshirani\cite{efron1993}。本文不声称区块自助法自动修正所有非平稳性；它量化的是给定窗口、区块长度和抽样机制下的估计不确定性。
+
+有限状态主实验使用 200 次 bootstrap。后续计时研究使用 50 次 bootstrap 和 512 步监测间隔，在 10 个新种子上保持价值非劣效和主要触发行为。快速配置只用于工程计时，不替换主确认统计参数。
+
+\section{三级证据映射}
+
+设低影响阈值和高影响阈值分别为 $\delta_0,\delta_1$，且 $\delta_0<\delta_1$。有限状态主实验使用
+\[
+\delta_0=0.20,\qquad\delta_1=0.55.
+\]
+证据等级定义为
+\[
+\mathrm{Level}_t=
+\begin{cases}
+\text{低}, & U_t\le\delta_0,\\
+\text{高}, & L_t\ge\delta_1,\\
+\text{不确定}, & \text{其他}.
+\end{cases}
+\]
+若未决质量 $u_t$ 大于预设上限，则无论点估计为何，优先判为不确定。低证据不等于“确认没有变化”，而是“当前区间不支持额外加强适应”；基础 PPO 更新仍可继续。高证据表示样本支持较大比例决策翻转；不确定表示继续收集数据或维持标准更新。三分法服务更新调度，而不是强制每个窗口输出二元结论。
+
+\section{置信下界驱动的单边 CUSUM}
+
+单窗口高证据可能因样本有限而漏报持续但较弱的变化。本文将区间的置信下界输入单边 CUSUM：
+\begin{equation}\label{eq:cusum}
+S_t=\max\left(0,S_{t-1}+L_t-k\right),
+\end{equation}
+其中 $k$ 为允许量。若 $S_t\ge h$，产生告警并清零。经典 CUSUM 来自 Page\cite{page1954}，变化后最优停止与误报控制背景来自 Lorden\cite{lorden1971}，在强化学习中的应用可参见文献\cite{canonaco2020,alegre2021,li2025}。
+
+使用 $L_t$ 而非 $\widehat I_t$ 的原因是：若翻转点估计很高但置信下界为零，该高值可能由小样本或近似并列动作造成；直接累计点估计会使噪声越过阈值。以下界作为输入相当于要求连续窗口同时具有方向效应和统计置信度。式~\eqref{eq:cusum} 的阈值 $h$ 只在稳定序列上校准：
+\[
+h=\inf\left\{ \tilde h:
+\widehat{ARL}_0(\tilde h)\ge ARL_0^{\mathrm{target}}\right\}.
+\]
+有限状态开发实验在 stable 日志上得到 $k=0.20$、$h=0.03$，估计 $ARL_0\approx2001$。阈值冻结后在全新种子上独立验证。该方法提供基于模拟校准的误报控制，不是对任意非平稳分布的解析保证。
+
+\section{PPO 更新预算调度}
+
+PPO 每轮先采集 rollout，再基于同一批数据执行多个 epoch 的 minibatch 优化\cite{schulman2017ppo}。记完整 rollout 为 $\mathcal B_t$，优化 epoch 数为 $K_t$，更新写为
+\[
+\theta_{t+1}=\mathrm{PPOUpdate}(\theta_t,\mathcal B_t,K_t).
+\]
+主调度器定义为
+\begin{equation}\label{eq:epoch-schedule}
+K_t=
+\begin{cases}
+3,& \mathrm{Level}_t=\text{低},\\
+6,& \mathrm{Level}_t=\text{不确定},\\
+9,& \mathrm{Level}_t=\text{高}.
+\end{cases}
+\end{equation}
+固定 PPO 始终使用 6 个 epoch。决策方法在证据不足时降到 3，在证据充分时提高到 9。所有方法使用相同环境交互步数、相同预训练 checkpoint、网络、学习率、裁剪参数和 rollout 长度；监测样本不从训练批次中删除。
+
+式~\eqref{eq:epoch-schedule} 是操作性离散化，不是从控制模型推导出的最优律。选择 3、6、9 的依据是：3 个 epoch 足以维持基础学习但恢复较慢；9 个 epoch 提供更强优化但可能过度更新；6 是标准基线。固定强度 oracle 和决策 oracle 实验表明，额外 epoch 不保证更高最终价值，因此不能把更强更新等同于更好适应。
+
+\section{Critic 可塑性恢复的独立扩展}
+
+可塑性研究提示，增加同一批 rollout 的 epoch 只增加梯度步数，不能直接解决 critic 对后期价值目标响应不足\cite{dohare2024,lyle2022,nikishin2022,ma2024}。为此，本文另设一个独立开发实验：只在高证据由非高等级进入高等级时，对 critic 输出头 $\phi$ 做部分重新初始化：
+\begin{equation}\label{eq:critic-reset}
+\phi\leftarrow(1-\alpha)\phi+\alpha\phi_0,\qquad \alpha=0.5,
+\end{equation}
+其中 $\phi_0$ 来自私有随机数生成器的正交初始化。随后只清空 $\phi$ 对应的 Adam 一阶、二阶矩；actor 输出头和共享 backbone 保持不变。持续高证据只维持 9 个 epoch，不重复 reset；只有证据离开高等级后再次进入高等级才触发新事件。
+
+私有随机数生成器是实验控制要求。若重置推进全局 PyTorch RNG，后续动作采样序列会相对 epoch-only 对照组额外改变，使 reset 机制和轨迹随机性混杂。式~\eqref{eq:critic-reset} 只检验最小 critic 头重置；完整网络 reset、蒸馏、样本回放和学习率调整不在当前主方法内。
+
+\section{算法流程}
+
+完整监测与调度流程如下。
+\begin{enumerate}
+  \item 使用冻结参数预训练 PPO，保存稳定 checkpoint。
+  \item 各方法从同一 checkpoint 加载策略，使用相同随机种子和在线交互预算。
+  \item 每个监测周期构造相邻参考窗口和近期窗口。
+  \item 检查状态动作最小访问次数及排序边际；不足时记为未决。
+  \item 估计两个窗口的奖励与转移，并分别执行值迭代。
+  \item 计算状态级最优动作翻转和状态占用加权决策影响。
+  \item 对轨迹区块重抽样，构造决策影响置信区间。
+  \item 根据区间上下界和未决质量输出三级证据。
+  \item 将置信下界输入 CUSUM，达到阈值时告警并定位。
+  \item 根据证据级别选择下一轮 PPO 优化 epoch。
+  \item 在独立 critic-reset 实验中，按式~\eqref{eq:critic-reset} 处理高证据上沿事件。
+  \item 继续交互并记录触发、更新成本、最终价值和恢复状态。
+\end{enumerate}
+
+\section{计算复杂度与工程权衡}
+
+设状态数为 $S$、动作数为 $A$、值迭代轮数为 $I_V$、bootstrap 次数为 $B$。一次窗口值迭代的主要计算量约为
+\[
+O(SA\cdot S\cdot I_V)=O(S^2AI_V).
+\]
+若对两个窗口和 $B$ 次 bootstrap 分别执行，则监测计算量约为
+\[
+O(2BS^2AI_V).
+\]
+在原 200 次 bootstrap、256 步监测间隔下，监测开销可能抵消减少 epoch 的收益。向量化 bootstrap 可降低常数项，降低监测频率可直接减少单位在线步数内监测次数。快速配置使用 50 次 bootstrap 和 512 步间隔，其统计结果保持非劣，但完全串行 wall-clock 只出现小幅改善。统计复杂度与实际工程成本必须分别报告。
+
+\section{方法假设与可识别性}
+
+\paragraph{假设 1（局部平稳）}
+窗口内部奖励和转移近似平稳，能够代表同一环境阶段。
+
+\paragraph{假设 2（覆盖充分）}
+当前策略访问的关键状态动作对具有足够观测次数，且动作排序边际不为零。
+
+\paragraph{假设 3（证据持续性）}
+影响决策的变化在相邻监测窗口内具有可累积持续性。
+
+若窗口内部快速连续变化，经验 $R,P$ 是多个机制的混合，动作翻转解释会变弱。若关键动作很少被选择，价值无法可靠估计，应主动标记未决。若两个动作长期近似并列，最优动作翻转本身缺少稳定业务含义。Open Bandit 和部分 KuaiRand 分区的失败说明，近似并列可能比总体样本量更限制可识别性。CUSUM 对持续小变化更敏感；若变化在单窗口内迅速结束，序贯检验可能无法积累足够证据。
+
+\section{统计证据与运行决策的关系}
+
+本文不把“拒绝平稳”直接等同于“重训”。统计证据只决定在三种外层更新预算之间切换。低证据时仍执行基础 epoch；不确定时维持标准更新；高证据时提高优化预算，并在独立开发实验中尝试 critic 可塑性恢复。告警、定位和适应是三个不同输出：告警回答是否存在持续决策影响，定位回答哪些上下文或状态发生翻转，适应则需要在价值、成本和稳定性约束下另行验证。

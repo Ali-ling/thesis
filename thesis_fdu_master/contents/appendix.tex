@@ -1,0 +1,164 @@
+% !TEX root = ../main.tex
+
+\chapter{算法伪代码}\label{app:algorithms}
+
+\begin{algorithm}[!htbp]
+  \caption{窗口决策影响计算}
+  \label{algo:impact}
+  \small
+  \KwIn{轨迹序列 $\mathcal D$，参考窗口 $W_{\mathrm{ref}}$，近期窗口 $W_{\mathrm{rec}}$，窗口长度 $H$，最小访问次数 $n_{\min}$，平局容差 $\varepsilon_Q$，bootstrap 次数 $B$}
+  \KwOut{决策影响点估计 $\widehat I$，区间下界 $L$，上界 $U$，未决质量 $u$}
+  使用 $W_{\mathrm{ref}}$ 估计 $\widehat R_{\mathrm{ref}},\widehat P_{\mathrm{ref}}$，值迭代得到 $\widehat Q_{\mathrm{ref}}$\;
+  使用 $W_{\mathrm{rec}}$ 估计 $\widehat R_{\mathrm{rec}},\widehat P_{\mathrm{rec}}$，值迭代得到 $\widehat Q_{\mathrm{rec}}$\;
+  计算近期窗口状态占用 $\widehat d^\pi$\;
+  \ForEach{状态 $s$}{
+    \If{$N_{W_{\mathrm{ref}}}(s,a)<n_{\min}$ 或 $N_{W_{\mathrm{rec}}}(s,a)<n_{\min}$}{
+      将 $s$ 标记为未决\;
+    }
+    \ElseIf{最大与次优动作价值差小于 $\varepsilon_Q$}{
+      将 $s$ 标记为未决\;
+    }
+    \Else{
+      计算 $F_s=\Ind[\argmax_a\widehat Q_{\mathrm{rec}}(s,a)\neq\argmax_a\widehat Q_{\mathrm{ref}}(s,a)]$\;
+    }
+  }
+  由式~\eqref{eq:decision-impact} 计算 $\widehat I$，并汇总未决质量 $u$\;
+  对轨迹区块执行 $B$ 次有放回重抽样，每次重新估计 $I^{(r)}$\;
+  \Return 点估计、bootstrap 95\% 下界 $L$、上界 $U$ 与未决质量 $u$\;
+\end{algorithm}
+
+\begin{algorithm}[!htbp]
+  \caption{置信下界 CUSUM}
+  \label{algo:cusum}
+  \small
+  \KwIn{窗口序列，允许量 $k$，阈值 $h$，未决上限 $u_{\max}$，低/高阈值 $\delta_0,\delta_1$}
+  \KwOut{告警时点、证据级别序列与定位信息}
+  初始化 $S_0=0$\;
+  \ForEach{监测窗口 $t$}{
+    计算 $\widehat I_t$、$L_t$、$U_t$ 和 $u_t$\;
+    \If{$u_t>u_{\max}$}{
+      级别设为“不确定”\;
+    }
+    \ElseIf{$U_t\le\delta_0$}{
+      级别设为“低”\;
+    }
+    \ElseIf{$L_t\ge\delta_1$}{
+      级别设为“高”\;
+    }
+    \Else{
+      级别设为“不确定”\;
+    }
+    根据式~\eqref{eq:cusum} 更新 $S_t$\;
+    \If{$S_t\ge h$}{
+      记录告警、当前窗口与受影响上下文\;
+      $S_t\leftarrow0$\;
+    }
+  }
+\end{algorithm}
+
+\begin{algorithm}[!htbp]
+  \caption{证据驱动的 PPO 更新调度}
+  \label{algo:ppo}
+  \small
+  \KwIn{当前策略参数 $\theta$，rollout $\mathcal B_t$，证据级别，schedule 参数，可选的 critic-reset 开关}
+  \KwOut{更新后的策略参数}
+  使用 $\mathcal B_t$ 计算回报、优势和 PPO 损失\;
+  \If{证据级别为低}{$K_t\leftarrow3$\;}
+  \ElseIf{证据级别为不确定}{$K_t\leftarrow6$\;}
+  \Else{$K_t\leftarrow9$\;}
+  \If{启用 critic-reset 且证据由非高进入高}{
+    按式~\eqref{eq:critic-reset} 软重置 critic 输出头，并清空其 Adam 状态\;
+  }
+  使用完整 $\mathcal B_t$ 执行 $K_t$ 个 epoch 的 PPO 优化\;
+  \Return 更新后的参数\;
+\end{algorithm}
+
+\chapter{实验参数与复现说明}\label{app:reproduction}
+
+\section{有限状态主实验}
+
+\begin{table}[!htbp]
+  \centering
+  \caption{有限状态实验冻结参数}
+  \begin{tabular}{@{}lr@{}}
+    \toprule
+    参数 & 数值 \\
+    \midrule
+    预训练步数 & 12,000 \\
+    在线步数 & 16,000 \\
+    变化步 & 2,000 \\
+    熵系数 & 0.02 \\
+    行为混合概率 & 0 \\
+    rollout 长度 & 256 \\
+    标准 epochs & 6 \\
+    base/strong epochs & 3 / 9 \\
+    minibatch & 64 \\
+    学习率 & $3\times10^{-4}$ \\
+    隐藏层宽度 & 64 \\
+    监测窗口 & 1,500 \\
+    监测间隔 & 256 \\
+    最小访问次数 & 2 \\
+    bootstrap 次数 & 200 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+正式种子为 20270501--20270510；CUSUM 确认种子为 20272701--20272710；非劣效确认种子为 20271701--20271720；成本确认种子为 20274801--20274810；critic-reset 开发种子为 20275101--20275105。
+
+\section{CUSUM 冻结参数}
+
+有限状态主 CUSUM：
+\[
+\text{输入}=L_t,\qquad k=0.20,\qquad h=0.03,\qquad
+\widehat{ARL}_0\approx2001.
+\]
+第三方 KuaiRand：
+\[
+k=0.03,\qquad h=0.001,\qquad \widehat{ARL}_0\approx1001.
+\]
+阈值只在稳定开发数据上校准，确认阶段不重新选择。
+
+\section{真实数据参数}
+
+第三方 KuaiRand 主应用参数为：24 小时窗口、Top-1 动作、最小曝光 100、排序边际 0.005、Beta 先验强度 50、100 次 bootstrap。官方 KuaiRand-Pure 主分析限定 \texttt{tab=1}，使用四个用户活跃度上下文、Top-10 视频 tag、1000 次后验采样、排序边际 0.005、最小切换效应 0.01、$\delta_0=0.03$、$\delta_1=0.15$、未决上限 0.20。
+
+\section{复现与测试}
+
+项目要求运行：
+\begin{lstlisting}[language=bash,style=lstStyleCode]
+python -m unittest -v \
+  test_decision_detector.py \
+  test_update_scheduler.py \
+  test_ppo_arena.py \
+  test_run_arena_experiments.py \
+  test_calibrate_ppo_budget.py \
+  test_analyze_formal_results.py \
+  test_analyze_critic_reset.py \
+  test_kuairand_application.py \
+  test_hierarchical_change_monitor.py \
+  test_sequential_decision_cusum.py
+python -m unittest -v test_open_bandit_topk.py
+\end{lstlisting}
+测试仅证明实现边界和确定性，不等同于统计结论。原始数据、模型 checkpoint、压缩轨迹和大型日志不进入论文源码目录。
+
+\chapter{补充结果与失败实验}\label{app:failures}
+
+\section{暂停与预算分配}
+
+无界 \method{decision\_hold} 在全局和渐变翻转中将最终价值从固定 PPO 的约 27.8 降至 21.2--21.6；最多暂停 4 轮的安全阀仅恢复到约 23.5--23.8。预算封顶的 \method{budgeted} 在全局和渐变场景均未恢复，平均约 1.1 epochs/round。失败原因是低证据阶段长期不更新，使高证据出现时已错过适应窗口。
+
+\section{分层 Beta-Binomial 监测}
+
+block 1 的低曝光局部召回为 6/10，但 block 0 降为 0/10，block 2 独立确认中高曝光局部 5/10、低曝光局部 3/10、全局翻转 6/10，均未达到冻结召回门槛。跨 block 可比较比例和动作边际差异说明，经验贝叶斯收缩不能自动解决真实数据的排序不可识别问题。
+
+\section{Open Bandit}
+
+商品级、类别级和 Top-3 半合成实验均未通过已知变化验证。主要原因是低点击率、短时间跨度和相近动作价值，使固定 Top-$K$ 集合本身不稳定。该失败应作为数据粒度边界保留，而不是“Open Bandit 没有价值”的结论。
+
+\chapter{数据、伦理与许可说明}\label{app:data}
+
+本文使用 KuaiRand、KuaiRand-Pure 与 Open Bandit 等公开推荐数据，以及 MIT 许可的 Flappy Bird Gymnasium 和开源 PPO 实现。KuaiRand 与 KuaiRand-Pure 的使用遵循其发布页面和数据集许可；Open Bandit 提供带动作选择概率的公开日志；Flappy Bird Gymnasium 和 Stable-Baselines3 分别按其开源许可使用。
+
+推荐数据可能包含匿名用户行为、上下文和内容标签。本文只使用公开匿名数据，不尝试重新识别用户，不将数据用于用户画像之外的商业目的。随机曝光干预结果描述公开数据中的条件反馈结构，不代表本文在真实平台额外执行了随机实验。
+
+第三方处理版 KuaiRand 与官方 KuaiRand-Pure 在正文中明确区分。所有原始数据、模型 checkpoint、压缩轨迹和大型日志不进入 Git 仓库；公开材料保留代码、协议、汇总结果、图、论文源码和复现说明。

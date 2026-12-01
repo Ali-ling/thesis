@@ -1,6 +1,6 @@
 # 跨设备项目交接说明
 
-> 最后同步：2026-11-24  
+> 最后同步：2026-12-01
 > 分支：`main`  
 > 远程：`git@github.com:Ali-ling/thesis.git`
 
@@ -32,14 +32,27 @@
 - 更新强度消融与 oracle 调度分析；
 - Open Bandit 完整数据下载、审计、真实窗口分析；
 - Open Bandit 半合成已知变化注入原型；
-- 20 个主测试和 2 个 Open Bandit 测试。
+- KuaiRand 第三方处理版 block 0/1 下载、结构审计和真实窗口分析；
+- KuaiRand block 1 独立 Top-1 真实窗口实验；
+- KuaiRand block 1 十个新种子的已知变化半合成实验；
+- `decision_hold` 无界与 bounded 开发实验，并确认暂停更新会损害恢复；
+- 20 个全新种子的 decision-vs-fixed 非劣效确认实验；
+- 置信区间下界驱动的决策 CUSUM 及 10 个新种子独立确认；
+- 官方 KuaiRand-Pure 下载、MD5 校验、随机干预聚合与覆盖审计；
+- 统一论文结果总表、图表清单和结果章节草稿；
+- 形成 `论文完整稿_v2.md`：含封面占位、声明、中英文摘要、第 1–6 章、
+  32 篇正文引用、讨论、有效性威胁、参考文献、算法与复现附录；
+- 完成 Flappy Bird 开源游戏 10 种子独立确认补充准实验，并更新论文第 5.14 节；
+- 完成端到端 PPO 训练成本 10 种子完全串行确认：价值非劣效通过，但 5% wall-clock 目标未通过；
+- 33 个主测试和 2 个 Open Bandit 单元测试。
 
 未完成：
 
-- 没有取得可访问的 KuaiRand-Pure 文件；
-- 真实数据决策变化统计量尚未通过已知变化召回验证；
-- 真实数据章节尚未形成“多数正向、少量负向”的证据；
-- 论文正文尚未系统撰写。
+- 官方 KuaiRand-Pure 尚未进入时间干预监测，只完成了聚合与数据审计；
+- 第三方 KuaiRand 自然窗口没有确认告警，只能作为边界结果；
+- 高曝光/全局已知变化已得到正向支持，低曝光局部和渐变变化仍失败；
+- 真实数据章节尚未系统写入论文正文。
+- 毕业论文完整工作稿已形成，下一步是逐章审校、套用学校模板和核对参考文献格式。
 
 ## 3. 冻结的有限状态实验参数
 
@@ -88,6 +101,299 @@ strong_epochs = 9
 - `results/formal_v3/analysis/group_summary.csv`
 - `results/formal_v3/analysis/decision_vs_fixed.csv`
 - `results/formal_v3/figures/`
+
+### 非劣效确认
+
+2026-11-26 使用全新种子 `20271701–20271720` 完成 240 次配对适配：
+
+```text
+six scenarios all pass 2% value-noninferiority
+scenario-mean PPO epochs reduced by about 31%–45%
+global_flip high trigger rate = 100%
+gradual_flip high trigger rate = 100%
+other four scenarios high trigger rate = 0%
+```
+
+六个场景的相对最终价值差 95% 区间下界均高于 `-0.02`。因此当前最强的正向
+结论是：
+
+> decision 在预设价值容差内保持非劣，同时显著降低了 PPO 优化轮数。
+
+这不是最终回报提升，也不是总 wall-clock 成本下降。详见：
+
+- `实验协议_非劣效确认_v1.md`
+- `非劣效确认报告_v1.md`
+- `results/noninferiority_confirm_v1/analysis/decision_vs_fixed.csv`
+- `results/noninferiority_confirm_v1/analysis/noninferiority_confirmation.png`
+
+### 决策 CUSUM 独立确认
+
+在已有 decision 日志上新增置信区间下界驱动的单边 CUSUM：
+
+```text
+x_t = ci_lower(I_t)
+allowance = 0.20
+threshold = 0.03
+estimated_ARL0 = 2001
+```
+
+开发种子 `20270501–20270510` 回放显示稳定、奖励平移和转移扰动 0 误报，
+全局/渐变召回从 90% 提升到 100%。
+
+冻结阈值后在全新种子 `20272701–20272710` 确认：
+
+```text
+stable / reward / transition / local: 0 alarms
+global flip: 100% recall
+gradual flip: 100% recall
+pre-change alarms: 0
+```
+
+种子 `20272707` 的检测延迟由 1328 降到 1072，其余不晚于单窗方法。这是目前
+最强的统计检测正向结果。详见：
+
+- `实验协议_决策CUSUM确认_v1.md`
+- `决策CUSUM确认报告_v1.md`
+- `results/decision_cusum_confirm_v1/summary.csv`
+
+### KuaiRand 真实尺度 CUSUM 应用
+
+在第三方 KuaiRand block 1 上校准 `ci_lower` CUSUM：
+
+```text
+allowance = 0.03
+threshold = 0.001
+estimated_ARL0 = 1001
+```
+
+block 2 使用 10 个新种子独立验证：
+
+```text
+stable: 0% alarms
+global reward shift: 0% alarms
+high-exposure local: 100% recall
+low-exposure local: 100% recall
+global flip: 100% recall
+gradual flip: 0% recall
+pre-change alarms: 0
+```
+
+定位：
+
+```text
+high-exposure precision=0.967, recall=1.000
+low-exposure precision=1.000, recall=0.725
+global precision=1.000, recall=0.817
+```
+
+block 2 自然 30 个转换没有 CUSUM 告警，平均影响 0.0376，平均未决质量 0.1043。
+这是真实曝光结构上的半合成已知变化应用，不是在线平台实验。详见
+`KuaiRand真实尺度CUSUM应用报告_v1.md`。
+
+### 开源游戏补充准实验
+
+游戏：`flappy-bird-gymnasium==0.4.0`（MIT），12 维结构化状态，2 动作。
+依赖固定为 `gymnasium==0.29.1`、`pygame==2.5.2`、
+`stable-baselines3==2.7.0`。v2 使用开发种子 `20273311–20273313` 和独立确认
+种子 `20273401–20273410`。
+
+确认基线：
+
+```text
+training = 200000 PPO steps per seed
+mean score = 1.710, minimum seed mean = 1.533
+mean P(score >= 1) = 0.977, minimum = 0.900
+```
+
+10 个确认种子上的引擎短程动作价值影响：
+
+```text
+baseline = 0
+cosmetic = 0
+gap92 = 0.0370, 95% CI [0.0273, 0.0467]
+physics = 0.0411, 95% CI [0.0350, 0.0472]
+severe = 0.0793, 95% CI [0.0632, 0.0954]
+```
+
+检测确认：
+
+```text
+pre-change alarms = 0/10 seeds
+gap92 detection = 4/10
+physics detection = 10/10
+mean physics alarm delay = 0.8 blocks
+```
+
+固定与证据驱动联合调度：
+
+```text
+fixed final score = 1.2167
+adaptive final score = 1.1833
+paired difference = -0.0333, 95% CI [-0.4587, 0.3920]
+fixed optimizer epoch passes = 108
+adaptive optimizer epoch passes = 83.7
+mean reduction = 22.5%
+```
+
+可写结论：训练增加后 10/10 种子达到能力门槛；外观变化零影响；局部、物理和
+严重规则变化呈递增方向；变化前 CUSUM 零误报；physics 检出 10/10；联合调度
+减少约 22.5% 的名义 PPO optimizer epoch pass（108→83.7），且未发现显著得分
+差异。该数字不是 wall-clock 或总训练计算量。
+
+边界：动作价值是 12 步启发式后续控制代理，不是无限期 Q*；弱 gap92 仅 4/10
+检出；未预注册得分非劣效界，不能写正式非劣效通过。详见
+`FlappyBird游戏准实验报告_v2.md`，论文第 5.14 节已更新。
+
+### wall-clock 追踪
+
+2026-11-26 增加了逐 rollout 的分项计时：
+
+```text
+rollout / GAE / detection / bootstrap / PPO / policy evaluation / total
+```
+
+结果：
+
+- 原 `200 bootstrap + 256 interval`：PPO 节省约 0.8–1.5 秒，但监测多出
+  7–15 秒，整轮通常比 fixed 慢 24%–56%；
+- bootstrap 向量化后保持策略和触发完全一致，但整轮仍偏慢；
+- `50 bootstrap + 512 interval` 在 10 个种子上价值非劣效与触发行为通过；
+- 并行计时受 CPU 竞争污染，不能使用；
+- 完全串行复测中发生一次外部暂停异常，用同 checkpoint 重测后恢复；
+- post-hoc 串行敏感性分析显示约 `3.2%` wall-clock 下降，
+  95% 区间约 `[-4.50%, -2.01%]`，但未达到预注册 5% 目标。
+
+因此只能写“小幅 wall-clock 收益”，不能写“31%–45% 总训练成本下降”。
+
+### 端到端成本独立确认（2026-12-01）
+
+新增种子 `20274801–20274810`，6 场景、fixed/decision 配对，共 120 次完全串行
+运行（单 worker、单 torch 线程、CPU、快速监测 `50 bootstrap / 512 interval`）：
+
+```text
+all six scenarios pass 2% value noninferiority
+seed-scenario mean wall-clock change = -2.81%
+95% CI = [-5.95%, +0.26%]
+fixed total = 600.57 s
+decision total = 579.49 s
+pooled time ratio = -3.51%
+5% target passed = false
+```
+
+分项平均差（decision - fixed）：
+
+```text
+PPO update = -1.138 s
+detection = +0.850 s
+  bootstrap is a sub-interval of detection = +0.677 s
+rollout = -0.063 s
+total = -0.351 s
+```
+
+PPO 更新节省大于监测开销，因此 direction 为正；但总效应小、区间跨 0，且未达到
+5%。运行顺序固定为 fixed 后 decision，仍可能存在顺序效应。不能把成本优化提升
+为主贡献。详见 `端到端训练成本确认报告_v1.md` 和
+`results/cost_confirm_v1/analysis/cost_summary.json`。
+
+详见：
+
+- `计时与更新成本报告_v1.md`
+- `实验协议_计时基准_v1.md`
+- `实验协议_快速监测计时复测_v2.md`
+- `results/fast_monitor_timing_v2/analysis/wall_clock_aggregate_repeat_sensitivity.json`
+
+### 分层 Beta-Binomial 最小原型
+
+已实现：
+
+- `hierarchical_change_monitor.py`
+- `analyze_hierarchical_kuairand.py`
+- `run_hierarchical_semisynthetic.py`
+- 3 个单元测试
+
+它采用动作全局率 → 上下文长期率 → 日窗口 Beta 后验的经验贝叶斯收缩，不需要
+bootstrap。冻结原型参数为：
+
+```text
+context_prior_strength = 50
+window_prior_strength = 50
+posterior_samples = 1000
+ranking_margin = 0.005
+min_switch_effect = 0.01
+delta0 = 0.03
+delta1 = 0.15
+max_unresolved_mass = 0.20
+```
+
+block 1 的 10 种子半合成：
+
+```text
+stable false high = 0
+global reward shift false high = 0
+high-exposure local recall = 10/10
+low-exposure local recall = 6/10
+global flip recall = 10/10
+gradual flip recall = 0/20
+```
+
+block 0 未复现：
+
+```text
+high-exposure local recall = 6/10
+low-exposure local recall = 0/10
+global flip recall = 3/10
+gradual flip recall = 0/30
+all false high = 0
+```
+
+两个 block 的自然窗口都是 0 个高影响。该原型目前不接入 PPO，也不能继续在
+block 0/1 上调先验挑结果。详见 `分层监测最小原型报告_v1.md`。
+
+### block 2 独立确认（失败）
+
+block 2 三个 split 均通过结构审计，共聚合 15,586,295 次曝光。按
+`实验协议_分层监测block2确认_v1.md` 冻结参数运行 10 个新种子：
+
+```text
+stable false high = 0
+global reward shift false high = 0
+high-exposure local recall = 5/10
+low-exposure local recall = 3/10
+global flip recall = 6/10
+gradual flip recall = 1/30
+```
+
+召回门槛全部失败。真实 block 2 窗口：
+
+```text
+0 high, 20 uncertain, 10 low
+mean unresolved mass = 0.1640
+```
+
+按协议停止分层监测器接入 PPO，不再在 block 0/1/2 上调先验。详见
+`分层监测block2独立确认报告_v1.md`。
+
+### 暂停更新负结果
+
+无界 `decision_hold` 在开发种子 `20271601` 的 global/gradual flip 中把最终
+价值从约 27.8 降到约 21.2–21.6。加入最多暂停 4 轮的安全阀后仅恢复到
+23.5–23.8，仍明显差于 fixed 和 decision。因此暂停更新路线被否决。
+
+### 预算中性分配负结果
+
+新增 `fixed_base`（每轮 3 epochs）和 `budgeted`（总预算不超过 fixed_base，
+low 为 0、uncertain 为 3、high 最多 9）。3 个新开发种子结果：
+
+```text
+global flip:  budgeted=21.532, fixed_base=27.674, recovery=0%
+gradual flip: budgeted=21.675, fixed_base=27.630, recovery=0%
+```
+
+稳定、奖励平移和局部变化没有严重退化，但全局/渐变翻转全部失败。原因是
+low 阶段长期 0 epoch，实际平均仅约 1.1 epochs/round，预算没有在变化前使用。
+
+按协议停止该版本，不再调整 low epochs 或预算总额。详见
+`预算分配调度开发报告_v1.md`。
 
 ## 5. 更新强度消融
 
@@ -184,9 +490,108 @@ python build_open_bandit_application.py \
   --context-clusters 8 --action-clusters 5 --positions all
 ```
 
-## 8. KuaiRand-Pure
+## 8. KuaiRand 第三方处理版
 
-官方数据：
+当前实际数据源：
+
+```text
+Hugging Face dataset: salmon1802/KuaiRand
+处理路径: KuaiRand_Video_Action
+镜像 endpoint: https://hf-mirror.com
+license: apache-2.0
+```
+
+这不是官方 KuaiRand-Pure 原始包。论文必须写“基于 KuaiRand 的第三方处理版”。
+
+已下载：
+
+```text
+block 0:
+  train/data, train/user_info, train/item_info
+  valid/data, valid/user_info, valid/item_info
+  test/data, test/user_info, test/item_info
+
+block 1:
+  与 block 0 相同的 9 个配对分片
+```
+
+本地位置：
+
+```text
+data/kuairand/hf_sample/
+data/kuairand/hf_metadata/
+data/kuairand/application_v1/
+data/kuairand/application_v2/
+data/kuairand/application_v2_block1/
+```
+
+未来若要继续使用未下载的 block，可直接运行：
+
+```bash
+python download_kuairand_hf_sample.py \
+  --splits train valid test --block <BLOCK_ID> --include-metadata
+```
+
+### 关键数据审计
+
+block 1：
+
+```text
+train rows = 7,925,129 users = 852 click = 0.3845 long_view = 0.2665
+valid rows = 4,227,822 users = 3,350 click = 0.3781 long_view = 0.2588
+test  rows = 4,140,341 users = 3,317 click = 0.3729 long_view = 0.2557
+```
+
+三个 split 均满足：
+
+- `seq_len` 无越界；
+- 事件 item 与 `full_item_seq[seq_len]` 完全一致；
+- 反馈标签组合与 `full_action_seq[seq_len]` 完全一致；
+- 用户历史时间戳无不单调。
+
+### 真实应用结果
+
+block 1 的 6 上下文 × Top-1 独立实验：
+
+```text
+31 daily windows, 30 transitions
+0 high, 0 low, 30 uncertain
+mean impact = 0.0770
+max point impact = 0.2018
+mean unresolved mass = 0.0913
+```
+
+真实窗口存在短期候选变化，但 bootstrap 下界为 0，不能写成确认性变化。
+
+block 1 Top-1 半合成：
+
+```text
+high-exposure local: 10/10 recall, delay = 0
+global flip:         10/10 recall, delay = 0
+low-exposure local:  2/10 recall
+gradual flip:        0/20 recall
+stable:              0/300 high
+global reward shift: 0/300 high
+all false high:      0/1800
+```
+
+最稳妥的 KuaiRand 结论：
+
+> 在真实曝光结构和高覆盖已知变化下，长播率决定的最优动作变化可被即时确认，
+> 且稳定或统一奖励平移不会误报；真实自然窗口、低曝光局部变化和渐变变化仍是
+> 未通过确认的边界结果。
+
+关键产物：
+
+- `KuaiRand真实数据实验协议_v1.md`
+- `KuaiRand真实数据实验协议_v2.md`
+- `KuaiRand真实数据应用报告_v1.md`
+- `results/kuairand_block1_audit.json`
+- `results/kuairand_top1_block1/`
+- `results/kuairand_semisynthetic_top1_block1/`
+- `results/kuairand_summary_figures/`
+
+### 官方 KuaiRand-Pure（已取得）
 
 - <https://kuairand.com/>
 - <https://github.com/chongminggao/KuaiRand>
@@ -199,20 +604,94 @@ KuaiRand-Pure.tar.gz
 MD5: 0820331067a3784d9691136f772b35a7
 ```
 
-放置位置：
+2026-11-24 尝试时官方源返回 500/502，镜像返回 429。
+
+2026-11-26 已从 Zenodo 成功下载并校验：
 
 ```text
-data/kuairand/pure/KuaiRand-Pure.tar.gz
+archive bytes = 47,432,272
+MD5 = 0820331067a3784d9691136f772b35a7
+path = data/kuairand/pure/KuaiRand-Pure.tar.gz
 ```
 
-下载与校验：
+解压后日志规模：
 
-```bash
-python download_kuairand_pure.py
+```text
+random 2022-04-22..05-08: 1,186,059 rows, 27,285 users, 7,583 videos
+standard 2022-04-09..04-21: 1,141,112 rows, 26,210 users, 7,538 videos
+standard 2022-04-22..05-08: 295,497 rows, 25,877 users, 6,618 videos
 ```
 
-2026-11-24 尝试时 Zenodo 返回 500/502，Hugging Face 第三方镜像返回 429，
-因此尚无 KuaiRand 数据。
+随机日志 `is_rand=1` 为 1,186,059 条，标准日志 `is_rand=0`。该数据具备
+已知随机曝光干预、时间戳、用户/视频特征和 12 类反馈，可作为第三优先真实
+应用数据。审计产物：
+
+- `audit_kuairand_pure.py`
+- `results/kuairand_pure_audit.json`
+- `build_kuairand_pure_application.py`
+- `audit_kuairand_pure_intervention.py`
+- `results/kuairand_pure_intervention_audit/`
+- `KuaiRandPure已知干预数据审计报告_v1.md`
+
+官方干预审计的关键约束：
+
+```text
+tab=1:     standard=223,513, random=1,178,025
+tab=0:     standard=28,074,  random=0
+tab=4:     standard=17,641,  random=0
+tab=other: standard=26,269,  random=8,034
+```
+
+随机曝光几乎只出现在 `tab=1`，因此总体随机/标准比较会被页面组成严重混杂。
+后续主分析必须限定在 `tab=1` 的四个用户活跃度上下文中，`tab=other` 只作
+敏感性分析。
+
+### 官方 Pure 随机曝光静态干预确认
+
+在共同支持的 `tab=1` 四上下文中执行 `is_rand=1` vs `0`：
+
+```text
+full impact = 0.9305, high, 3/4 contexts changed
+early impact = 0.9769, high, 3/4 contexts changed
+late impact = 0.9213, high, 3/4 contexts changed
+placebo high-impact = 0 / 200
+```
+
+变化的上下文均从 `tag_3` 切换到 `tag_9`。这是真实随机曝光干预导致的决策
+结构变化证据。不能说 tag_9 业务更优，也不能据此估计标准策略收益。
+
+关键产物：
+
+- `实验协议_KuaiRandPure静态干预确认_v1.md`
+- `KuaiRandPure静态干预确认报告_v1.md`
+- `analyze_kuairand_pure_intervention_effect.py`
+- `results/kuairand_pure_intervention_effect/summary.json`
+
+### 官方 Pure 时间 CUSUM 边界结果
+
+v1 错误地从半天日志 04-09 开始，首个转换出现假告警。v2 改用完整日
+04-10 至 05-08，共 29 天，并在 04-10 至 04-21 上校准：
+
+```text
+threshold = 0.001
+estimated ARL0 = 1001
+```
+
+真实时间序列：
+
+```text
+mean impact = 0.0301
+max impact = 0.2056
+max ci_lower = 0
+high evidence transitions = 0
+mean unresolved mass = 0.4794
+CUSUM triggers = 0
+```
+
+因此 04-22 平台干预没有被日级 CUSUM 检出。原因是日窗口支持不足且干预是持续
+混合曝光机制，而不是单个清晰动作翻转。静态同期 `is_rand` 对比仍是主要真实
+数据正向证据。不要调窗口或阈值追求时间 CUSUM 正结果。详见
+`KuaiRandPure时间CUSUM边界报告_v1.md`。
 
 ## 9. 新电脑启动步骤
 
@@ -230,40 +709,165 @@ python -m pip install -r requirements-analysis.txt
 3. `实验协议_v3.md`
 4. `正式实验报告_v1.md`
 5. `真实数据应用验证总结.md`
+6. `KuaiRand真实数据实验协议_v1.md`
+7. `KuaiRand真实数据实验协议_v2.md`
+8. `KuaiRand真实数据应用报告_v1.md`
+9. `实验协议_非劣效确认_v1.md`
+10. `非劣效确认报告_v1.md`
+11. `分层监测最小原型报告_v1.md`
+12. `分层监测block2独立确认报告_v1.md`
+13. `预算分配调度开发报告_v1.md`
+14. `实验协议_决策CUSUM确认_v1.md`
+15. `决策CUSUM确认报告_v1.md`
+16. `实验协议_KuaiRand真实监测应用_v1.md`
+17. `KuaiRand真实尺度CUSUM应用报告_v1.md`
+18. `KuaiRandPure已知干预数据审计报告_v1.md`
+19. `实验协议_KuaiRandPure静态干预确认_v1.md`
+20. `KuaiRandPure静态干预确认报告_v1.md`
+21. `实验协议_KuaiRandPure时间CUSUM确认_v1.md`
+22. `实验协议_KuaiRandPure时间CUSUM确认_v2.md`
+23. `KuaiRandPure时间CUSUM边界报告_v1.md`
+24. `论文结果总表_v1.md`
+25. `论文图表清单_v1.md`
+26. `论文结果章节草稿_v1.md`
+27. `论文完整稿_v2.md`
+28. `FlappyBird游戏准实验报告_v2.md`
+29. `论文方法来源与引用映射_v1.md`
+30. `端到端训练成本确认报告_v1.md`
 
 验证测试：
 
 ```bash
-python -m unittest -v test_decision_detector.py test_update_scheduler.py test_ppo_arena.py test_run_arena_experiments.py test_calibrate_ppo_budget.py test_analyze_formal_results.py
+python -m unittest -v test_decision_detector.py test_update_scheduler.py test_ppo_arena.py test_run_arena_experiments.py test_calibrate_ppo_budget.py test_analyze_formal_results.py test_analyze_critic_reset.py
+python -m unittest -v test_kuairand_application.py
 python -m unittest -v test_open_bandit_topk.py
 ```
 
-两个命令应分开运行。
+KuaiRand 测试可与主测试一起运行；Open Bandit 测试应单独运行。
 
 ## 10. 推荐下一步
 
 优先级 1：
 
-- 找到可信、可访问的 KuaiRand-Pure；
-- 先审计时间跨度、随机曝光比例、点击/长播放率、用户与视频类别覆盖；
-- 不直接开始最终实验。
+- 以 `论文完整稿_v2.md` 为主文件，逐章核对事实、统计口径和行文；
+- `论文完整稿_v2.md` 含 32 篇参考文献，正文引用覆盖 [1]–[32]；
+- 按 `论文方法来源与引用映射_v1.md` 校对正文引用，禁止把组合方法归给单篇论文；
+- 以 `论文结果总表_v1.md` 为唯一结果口径，停止新增实验；
+- 按 `论文结果章节草稿_v1.md` 完成第 4/5/6 章正文；
+- 按 `论文图表清单_v1.md` 固定主文表格和附录表；
+- 统一结论为“2% 价值容差内约 31%–45% PPO epoch 下降”，不写最终回报提升；
+- 官方 Pure 随机曝光静态干预作为真实数据主正向证据；
+- 第三方 KuaiRand 真实尺度 CUSUM 作为外部有效性验证；
+- 所有失败调度器和日级时间 CUSUM 作为适用边界。
 
 优先级 2：
 
-- 使用视频内容类别或标签预先划分类别动作；
-- 固定时间窗口、上下文聚类和阈值；
-- 在真实窗口中寻找可重复的动作类别偏好变化；
-- 用已知变化注入验证召回和误报。
+- 完成参考文献、方法公式符号表和实验参数统一；
+- 把 wall-clock 结果降级为工程边界，不进入主贡献；
+- 以 `端到端训练成本确认报告_v1.md` 的 10 种子串行结果为准；旧 3.2% 仅保留为历史
+  post-hoc 敏感性分析；
+- 将 Open Bandit、hierarchical 和 budgeted 失败整理成附录；
+- 检查所有图表的样本量、置信区间和数据来源标注。
 
 优先级 3：
 
-- 达到“多数正向、少量负向”的真实数据证据后，再写真实数据应用章节；
-- 若仍无正向结果，论文应限定为负结果和边界分析，不能继续调阈值。
+- 只有在导师明确要求业务收益时，才考虑新增带标准策略 propensity 的数据；
+- 当前论文不因缺少完整 OPE 而阻塞；
+- 不把 KuaiRand 条件率变化解释成 PPO 回报提升。
 
 ## 11. 当前禁止事项
 
 - 不要删除 Open Bandit 负结果；
 - 不要根据正式测试结果重新选择窗口或阈值；
+- 不要在 block 0/1 上继续调 Top-K、动作数、窗口或置信阈值后冒充确认性结果；
 - 不要用 `20270501–20270510` 作为新方法确认性实验种子；
+- 不要用 `20271701–20271720` 再做参数选择；它们已经用于非劣效确认；
 - 不要把半合成结果称为真实在线实验；
+- 不要把第三方 KuaiRand 镜像写成官方 KuaiRand-Pure；
 - 不要提交原始数据或大模型文件。
+
+## 12. Critic 可塑性恢复开发实验（2026-12-01）
+
+为提升方法的机制层次，新增独立开发实验
+`decision_critic_reset`。它不替代原 epoch 调度，也不修改既有确认结果。
+
+冻结设计：
+
+```text
+development seeds = 20275101-20275105
+pretrain_timesteps = 12000
+online_timesteps = 60000
+change_step = 20000
+critic_reset_fraction = 0.5
+trigger = non-high -> high edge only
+```
+
+最小实现只软重置 critic 输出头并清空其 Adam 状态，actor 和共享 backbone
+不变。新参数来自私有 generator，不得推进全局 PyTorch RNG。两次中止运行的
+原因和目录已记录在 `实验协议_critic可塑性恢复_v1.md`：
+
+```text
+results/critic_reset_dev_v1_aborted_rng/
+results/critic_reset_dev_v1_aborted_repeated_high/
+```
+
+正式开发结果：
+
+```text
+stable/reward/local reset events = 0
+global reset events = 5/5
+gradual reset events = 5/5
+global final value vs decision = -0.095%
+gradual final value vs decision = -0.414%
+global 95% recovery delay increase = 3788.8 steps
+gradual 95% recovery delay increase = 4249.6 steps
+go/no-go passed = false
+```
+
+该版本已按协议停止，不进入 10 种子确认，不调整 alpha、重置层或触发规则。
+详细结果见：
+
+- `Critic可塑性恢复开发报告_v1.md`
+- `results/critic_reset_dev_v1/analysis/gate_evaluation.json`
+- `results/critic_reset_dev_v1/analysis/paired_contrasts.csv`
+- `results/critic_reset_dev_v1/analysis/critic_reset_development.png`
+
+论文完整稿已增加方法、结果、摘要、讨论和结论中的对应负结果。参考文献已扩展
+到 50 篇，正文编号 [1]-[50] 均有引用。当前下一步不是继续调 critic reset，
+而是完成全文口径、图表、引用格式和答辩材料；若导师明确要求继续研究适应机制，
+应在新的独立协议下优先测试近期样本权重/replay 或 Adam 局部时间，不能复用
+本实验的开发种子。
+
+## 13. 复旦大学硕士论文 LaTeX 工程（2026-12-01）
+
+已基于 `fduMath_thesis-main` 模板新建独立工程：
+
+```text
+thesis_fdu_master/
+```
+
+关键配置：
+
+```text
+\documentclass[type=master,twoside]{fduthesis}
+degree = professional
+major = 应用统计
+```
+
+论文已拆分为摘要、符号表、6 章正文、4 个附录和 50 项 `references.bib`。
+编译使用：
+
+```powershell
+cd thesis_fdu_master
+latexmk -C main.tex
+latexmk -xelatex -interaction=nonstopmode -halt-on-error main.tex
+```
+
+当前 `main.pdf` 为 A4、85 页；50 篇文献全部由 Biber 处理，最终日志无
+overfull box、未定义引用或空参考文献。封面为“硕士学位论文（专业学位）”。
+作者已填写为黄宗悍，英文作者为 Huang Zonghan；导师为张淑芹；学号为
+2521010036。
+
+原始模板目录 `fduMath_thesis-main/` 不应修改；后续论文正文修改在
+`thesis_fdu_master/contents/` 中进行。LaTeX PDF、源码、图和 BibTeX 需要同步
+提交；辅助文件由该目录 `.gitignore` 排除。

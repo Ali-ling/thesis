@@ -29,6 +29,7 @@ def row(
         "recovery_delay": recovery,
         "trigger_events": str(trigger),
         "strong_updates": str(trigger),
+        "hold_updates": "0",
         "mean_epochs_post_change": "4" if trigger else "6",
     }
 
@@ -59,12 +60,16 @@ class FormalAnalysisTest(unittest.TestCase):
             left="decision",
             right="fixed",
             samples=100,
+            noninferiority_margin=0.02,
         )
 
         self.assertEqual(comparison["paired_runs"], 2)
         self.assertAlmostEqual(comparison["final_difference_mean"], 0.75)
         self.assertEqual(comparison["paired_recovery_runs"], 1)
         self.assertAlmostEqual(comparison["recovery_delay_difference_mean"], -1000.0)
+        self.assertIn("relative_final_difference_ci_lower", comparison)
+        self.assertIn("noninferior_at_margin", comparison)
+        self.assertIn("relative_epoch_difference_ci_lower", comparison)
 
 
 if __name__ == "__main__":

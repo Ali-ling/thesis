@@ -2,7 +2,8 @@
 
 The orchestrator currently covers the Stage 3 pilot:
 
-    fixed, periodic, CUSUM drift, and decision-evidence scheduling
+    fixed, periodic, CUSUM drift, decision-evidence scheduling, and
+    decision-evidence holding
 
 Each seed is pretrained once in the stable environment. All four methods for
 that seed then load the same checkpoint and receive the same initial policy.
@@ -29,7 +30,18 @@ from train_ppo_arena import (
 )
 
 
-METHODS = ["fixed", "periodic", "drift", "decision", "oracle"]
+METHODS = [
+    "fixed",
+    "fixed_base",
+    "periodic",
+    "drift",
+    "decision",
+    "decision_critic_reset",
+    "decision_hold",
+    "decision_hold_bounded",
+    "budgeted",
+    "oracle",
+]
 
 
 def summarize_run(
@@ -78,6 +90,24 @@ def summarize_run(
         None,
     )
     recovery_timesteps = int(recovered["timesteps"]) if recovered else None
+    timing_sources = {
+        "total_wall_clock_seconds": "update_total_time_seconds",
+        "total_rollout_seconds": "rollout_time_seconds",
+        "total_detection_seconds": "detection_time_seconds",
+        "total_bootstrap_seconds": "bootstrap_time_seconds",
+        "total_ppo_update_seconds": "ppo_update_time_seconds",
+        "total_critic_reset_seconds": "critic_reset_time_seconds",
+        "total_policy_evaluation_seconds": "policy_evaluation_time_seconds",
+    }
+    timing = {
+        output_name: float(
+            sum(
+                float(row.get(source_name, 0.0) or 0.0)
+                for row in rows
+            )
+        )
+        for output_name, source_name in timing_sources.items()
+    }
     return {
         "pre_change_value": reference_value,
         "post_change_min_value": minimum_value,
@@ -99,12 +129,33 @@ def summarize_run(
         "strong_updates": sum(
             int(row["ppo_epochs"]) == strong_epochs for row in rows
         ),
+        "hold_updates": sum(int(row["ppo_epochs"]) == 0 for row in rows),
         "mean_epochs_post_change": float(
             np.mean([int(row["ppo_epochs"]) for row in updated_rows])
         )
         if updated_rows
         else 0.0,
         "detections": sum(int(row["detection_ran"]) for row in rows),
+        "critic_reset_events": sum(
+            int(row.get("critic_reset_events", 0) or 0) for row in rows
+        ),
+        "mean_critic_head_grad_norm": float(
+            np.mean(
+                [
+                    float(row.get("critic_head_grad_norm", 0.0) or 0.0)
+                    for row in rows
+                ]
+            )
+        ),
+        "mean_critic_head_weight_norm": float(
+            np.mean(
+                [
+                    float(row.get("critic_head_weight_norm", 0.0) or 0.0)
+                    for row in rows
+                ]
+            )
+        ),
+        **timing,
     }
 
 
@@ -133,8 +184,19 @@ def aggregate_summary(rows: list[dict[str, object]]) -> list[dict[str, object]]:
         "trigger_latency",
         "trigger_events",
         "strong_updates",
+        "hold_updates",
         "mean_epochs_post_change",
         "detections",
+        "critic_reset_events",
+        "mean_critic_head_grad_norm",
+        "mean_critic_head_weight_norm",
+        "total_wall_clock_seconds",
+        "total_rollout_seconds",
+        "total_detection_seconds",
+        "total_bootstrap_seconds",
+        "total_ppo_update_seconds",
+        "total_critic_reset_seconds",
+        "total_policy_evaluation_seconds",
     ]
     output: list[dict[str, object]] = []
     for (scenario, method), group in sorted(groups.items()):
@@ -177,11 +239,13 @@ def build_online_config(
         monitor_min_visits=args.monitor_min_visits,
         bootstrap_samples=args.bootstrap_samples,
         bootstrap_block_length=args.bootstrap_block_length,
+        critic_reset_fraction=float(getattr(args, "critic_reset_fraction", 0.5)),
         periodic_interval=args.periodic_interval,
         cusum_threshold=args.cusum_threshold,
         cusum_allowance=args.cusum_allowance,
         cusum_warmup=args.cusum_warmup,
         cusum_baseline_rate=args.cusum_baseline_rate,
+        max_hold_rounds=int(getattr(args, "max_hold_rounds", 4)),
         device=args.device,
     )
 
@@ -396,11 +460,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--monitor-min-visits", type=int, default=2)
     parser.add_argument("--bootstrap-samples", type=int, default=60)
     parser.add_argument("--bootstrap-block-length", type=int, default=10)
+    parser.add_argument("--critic-reset-fraction", type=float, default=0.5)
     parser.add_argument("--periodic-interval", type=int, default=1_024)
     parser.add_argument("--cusum-threshold", type=float, default=1.0)
     parser.add_argument("--cusum-allowance", type=float, default=0.1)
     parser.add_argument("--cusum-warmup", type=int, default=4)
     parser.add_argument("--cusum-baseline-rate", type=float, default=0.05)
+    parser.add_argument("--max-hold-rounds", type=int, default=4)
     parser.add_argument("--device", choices=["cpu", "cuda", "auto"], default="cpu")
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--torch-threads", type=int, default=0)

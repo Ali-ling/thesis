@@ -61,6 +61,84 @@ class EvidenceDrivenScheduler:
         return self.schedule.standard_epochs
 
 
+class EvidenceHoldScheduler:
+    """Pause PPO updates only when low-impact evidence is sufficiently strong."""
+
+    def __init__(
+        self,
+        schedule: Optional[UpdateSchedule] = None,
+        *,
+        hold_epochs: int = 0,
+        max_hold_rounds: Optional[int] = None,
+    ) -> None:
+        if hold_epochs < 0:
+            raise ValueError("hold_epochs cannot be negative")
+        if max_hold_rounds is not None and max_hold_rounds <= 0:
+            raise ValueError("max_hold_rounds must be positive")
+        self.schedule = schedule or UpdateSchedule()
+        self.hold_epochs = int(hold_epochs)
+        self.max_hold_rounds = (
+            int(max_hold_rounds) if max_hold_rounds is not None else None
+        )
+        self.consecutive_hold_rounds = 0
+
+    def epochs_for(self, result: Optional[DetectionResult]) -> int:
+        if result is None:
+            self.consecutive_hold_rounds = 0
+            return self.schedule.standard_epochs
+        return self.epochs_for_level(result.evidence_level)
+
+    def epochs_for_level(self, evidence_level: Optional[str]) -> int:
+        if evidence_level == "low":
+            if (
+                self.max_hold_rounds is not None
+                and self.consecutive_hold_rounds >= self.max_hold_rounds
+            ):
+                self.consecutive_hold_rounds = 0
+                return self.schedule.standard_epochs
+            self.consecutive_hold_rounds += 1
+            return self.hold_epochs
+        self.consecutive_hold_rounds = 0
+        if evidence_level == "high":
+            return self.schedule.strong_epochs
+        return self.schedule.standard_epochs
+
+
+class BudgetedEvidenceScheduler:
+    """Reallocate a fixed total PPO epoch budget across rollout rounds."""
+
+    def __init__(
+        self,
+        total_budget: int,
+        schedule: Optional[UpdateSchedule] = None,
+        *,
+        low_epochs: int = 0,
+    ) -> None:
+        if total_budget < 0:
+            raise ValueError("total_budget cannot be negative")
+        if low_epochs < 0:
+            raise ValueError("low_epochs cannot be negative")
+        self.schedule = schedule or UpdateSchedule()
+        if low_epochs > self.schedule.strong_epochs:
+            raise ValueError("low_epochs cannot exceed strong_epochs")
+        self.total_budget = int(total_budget)
+        self.remaining_budget = int(total_budget)
+        self.low_epochs = int(low_epochs)
+
+    def epochs_for(self, result: Optional[DetectionResult]) -> int:
+        if result is None:
+            target = self.schedule.base_epochs
+        elif result.evidence_level == "low":
+            target = self.low_epochs
+        elif result.evidence_level == "high":
+            target = self.schedule.strong_epochs
+        else:
+            target = self.schedule.standard_epochs
+        epochs = min(max(target, 0), self.remaining_budget)
+        self.remaining_budget -= epochs
+        return epochs
+
+
 class PeriodicUpdateController:
     """Trigger strong updates once whenever a fixed time bucket is crossed."""
 

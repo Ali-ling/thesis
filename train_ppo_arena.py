@@ -27,6 +27,7 @@ import random
 from collections import deque
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from time import perf_counter
 from typing import Deque, Dict, Optional
 
 import numpy as np
@@ -42,8 +43,10 @@ from decision_detector import (
     TransitionRecord,
 )
 from update_scheduler import (
+    BudgetedEvidenceScheduler,
     CusumDriftController,
     EvidenceDrivenScheduler,
+    EvidenceHoldScheduler,
     PeriodicUpdateController,
     UpdateSchedule,
 )
@@ -83,11 +86,13 @@ class ArenaPPOConfig:
     monitor_min_visits: int = 2
     bootstrap_samples: int = 60
     bootstrap_block_length: int = 10
+    critic_reset_fraction: float = 0.5
     periodic_interval: int = 1_024
     cusum_threshold: float = 1.0
     cusum_allowance: float = 0.1
     cusum_warmup: int = 4
     cusum_baseline_rate: float = 0.05
+    max_hold_rounds: int = 4
     device: str = "cpu"
 
     def __post_init__(self) -> None:
@@ -105,6 +110,7 @@ class ArenaPPOConfig:
             "bootstrap_samples": self.bootstrap_samples,
             "bootstrap_block_length": self.bootstrap_block_length,
             "periodic_interval": self.periodic_interval,
+            "max_hold_rounds": self.max_hold_rounds,
         }
         invalid = [name for name, value in positive.items() if value <= 0]
         if invalid:
@@ -115,6 +121,8 @@ class ArenaPPOConfig:
             raise ValueError("gae_lambda must be in [0, 1)")
         if not 0.0 <= self.behavior_epsilon < 1.0:
             raise ValueError("behavior_epsilon must be in [0, 1)")
+        if not 0.0 < self.critic_reset_fraction <= 1.0:
+            raise ValueError("critic_reset_fraction must be in (0, 1]")
         if not (
             self.base_update_epochs
             <= self.update_epochs
@@ -254,6 +262,8 @@ def ppo_update(
         "entropy": [],
         "approx_kl": [],
         "clip_fraction": [],
+        "critic_head_grad_norm": [],
+        "critic_head_weight_norm": [],
     }
 
     for _ in range(epochs):
@@ -301,6 +311,11 @@ def ppo_update(
 
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
+            critic_grad_squared = sum(
+                float(parameter.grad.detach().pow(2).sum().cpu())
+                for parameter in model.critic.parameters()
+                if parameter.grad is not None
+            )
             nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
             optimizer.step()
 
@@ -312,6 +327,18 @@ def ppo_update(
             )
             metrics["clip_fraction"].append(
                 float(((ratio - 1.0).abs() > clip_range).float().mean().detach().cpu())
+            )
+            metrics["critic_head_grad_norm"].append(
+                float(np.sqrt(critic_grad_squared))
+            )
+            metrics["critic_head_weight_norm"].append(
+                float(
+                    sum(
+                        parameter.detach().pow(2).sum().cpu()
+                        for parameter in model.critic.parameters()
+                    )
+                )
+                ** 0.5
             )
     return {key: float(np.mean(values)) for key, values in metrics.items()}
 
@@ -345,6 +372,56 @@ def exact_policy_value(
         policy_rewards,
     )
     return float(values[int(initial_state)])
+
+
+def soft_reset_critic_head(
+    model: ArenaActorCritic,
+    optimizer: torch.optim.Optimizer,
+    *,
+    fraction: float,
+    generator: Optional[torch.Generator] = None,
+) -> None:
+    """Partially reinitialize the critic output head and clear its Adam state.
+
+    A private generator is used so that the reset does not advance PyTorch's
+    global RNG and thereby change subsequent action sampling.
+    """
+    if not 0.0 < fraction <= 1.0:
+        raise ValueError("fraction must be in (0, 1]")
+    generator = generator or torch.Generator(device="cpu").manual_seed(0)
+    parameters = list(model.critic.parameters())
+    with torch.no_grad():
+        for parameter in parameters:
+            old_parameter = parameter.detach().clone()
+            if parameter.ndim >= 2:
+                rows = int(parameter.shape[0])
+                columns = int(parameter.numel() // rows)
+                random_matrix = torch.randn(
+                    (rows, columns),
+                    generator=generator,
+                    dtype=torch.float32,
+                )
+                if rows < columns:
+                    orthogonal = random_matrix / random_matrix.norm(
+                        dim=1,
+                        keepdim=True,
+                    ).clamp_min(1e-12)
+                else:
+                    orthogonal, triangular = torch.linalg.qr(random_matrix)
+                    signs = torch.sign(torch.diagonal(triangular))
+                    signs[signs == 0.0] = 1.0
+                    orthogonal = orthogonal * signs.unsqueeze(0)
+                target = orthogonal.reshape(parameter.shape).to(
+                    device=parameter.device,
+                    dtype=parameter.dtype,
+                )
+            else:
+                target = torch.zeros_like(parameter)
+            parameter.copy_(
+                fraction * target + (1.0 - fraction) * old_parameter
+            )
+    for parameter in parameters:
+        optimizer.state.pop(parameter, None)
 
 
 def resolve_device(requested: str) -> torch.device:
@@ -402,9 +479,22 @@ class ArenaPPOTrainer:
     ) -> None:
         if scenario not in SCENARIOS:
             raise ValueError(f"unknown scenario: {scenario}")
-        if schedule_mode not in {"fixed", "periodic", "drift", "decision", "oracle"}:
+        if schedule_mode not in {
+            "fixed",
+            "fixed_base",
+            "periodic",
+            "drift",
+            "decision",
+            "decision_critic_reset",
+            "decision_hold",
+            "decision_hold_bounded",
+            "budgeted",
+            "oracle",
+        }:
             raise ValueError(
-                "schedule_mode must be 'fixed', 'periodic', 'drift', 'decision', or 'oracle'"
+                "schedule_mode must be 'fixed', 'periodic', 'drift', "
+                "'decision', 'decision_critic_reset', 'decision_hold', "
+                "'decision_hold_bounded', 'fixed_base', 'budgeted', or 'oracle'"
             )
 
         self.config = config
@@ -467,8 +557,29 @@ class ArenaPPOTrainer:
         )
         self.scheduler = EvidenceDrivenScheduler(
             self.update_schedule,
-            enabled=schedule_mode in {"decision", "oracle"},
+            enabled=schedule_mode in {
+                "decision",
+                "decision_critic_reset",
+                "oracle",
+            },
             fixed_epochs=config.update_epochs,
+        )
+        self.hold_scheduler = EvidenceHoldScheduler(
+            self.update_schedule,
+            hold_epochs=0,
+        )
+        self.bounded_hold_scheduler = EvidenceHoldScheduler(
+            self.update_schedule,
+            hold_epochs=0,
+            max_hold_rounds=config.max_hold_rounds,
+        )
+        number_of_updates = (
+            config.timesteps + config.rollout_steps - 1
+        ) // config.rollout_steps
+        self.budget_scheduler = BudgetedEvidenceScheduler(
+            total_budget=number_of_updates * config.base_update_epochs,
+            schedule=self.update_schedule,
+            low_epochs=0,
         )
         self.periodic_controller = PeriodicUpdateController(
             config.periodic_interval,
@@ -497,6 +608,11 @@ class ArenaPPOTrainer:
         self.steps_since_detection = config.monitor_interval
         self.rollout_cusum_triggers = 0
         self.last_cusum_mean_residual = 0.0
+        self.critic_reset_count = 0
+        self.critic_reset_generator = torch.Generator(device="cpu").manual_seed(
+            config.seed + 104_729
+        )
+        self.previous_detection_level: Optional[str] = None
         if schedule_mode == "oracle":
             reference_rewards, reference_transitions = self.env.model_at(
                 max(0, self.env.change_step - 1)
@@ -513,15 +629,24 @@ class ArenaPPOTrainer:
     def train(self) -> None:
         update_index = 0
         while self.timesteps < self.config.timesteps:
+            update_started = perf_counter()
             steps = min(
                 self.config.rollout_steps,
                 self.config.timesteps - self.timesteps,
             )
+            rollout_started = perf_counter()
             batch, last_value = self._collect_rollout(steps)
+            rollout_time = perf_counter() - rollout_started
+            detection_time = 0.0
             if self.schedule_mode == "drift":
+                detection_started = perf_counter()
                 self._maybe_measure_reward_drift()
+                detection_time += perf_counter() - detection_started
             if self.schedule_mode == "oracle":
+                detection_started = perf_counter()
                 self._update_oracle_decision()
+                detection_time += perf_counter() - detection_started
+            gae_started = perf_counter()
             batch.advantages, batch.returns = compute_gae(
                 batch.rewards,
                 batch.values,
@@ -530,37 +655,102 @@ class ArenaPPOTrainer:
                 self.config.gamma,
                 self.config.gae_lambda,
             )
+            gae_time = perf_counter() - gae_started
             self.steps_since_detection += steps
+            detection_started = perf_counter()
             detection_ran = self._maybe_detect()
+            detection_time += perf_counter() - detection_started
+            bootstrap_time = (
+                self.last_detection.bootstrap_time_seconds
+                if detection_ran and self.last_detection is not None
+                else 0.0
+            )
             next_timesteps = self.timesteps + steps
             epochs, controller_event, controller_triggered = self._select_epochs(
                 next_timesteps,
                 detection_ran,
             )
-            metrics = ppo_update(
-                self.model,
-                self.optimizer,
-                batch,
-                epochs=epochs,
-                minibatch_size=self.config.minibatch_size,
-                clip_range=self.config.clip_range,
-                value_coef=self.config.value_coef,
-                entropy_coef=self.config.entropy_coef,
-                max_grad_norm=self.config.max_grad_norm,
-                device=self.device,
-                rng=self.rng,
+            critic_reset_time = 0.0
+            reset_critic = (
+                self.schedule_mode == "decision_critic_reset"
+                and self._critic_reset_due(detection_ran)
             )
+            if reset_critic:
+                reset_started = perf_counter()
+                soft_reset_critic_head(
+                    self.model,
+                    self.optimizer,
+                    fraction=self.config.critic_reset_fraction,
+                    generator=self.critic_reset_generator,
+                )
+                critic_reset_time = perf_counter() - reset_started
+                self.critic_reset_count += 1
+            elif (
+                self.schedule_mode == "decision_critic_reset"
+                and detection_ran
+                and self.last_detection is not None
+                and self.last_detection.evidence_level == "high"
+            ):
+                controller_event = "decision_high_persistent"
+            ppo_started = perf_counter()
+            if epochs > 0:
+                metrics = ppo_update(
+                    self.model,
+                    self.optimizer,
+                    batch,
+                    epochs=epochs,
+                    minibatch_size=self.config.minibatch_size,
+                    clip_range=self.config.clip_range,
+                    value_coef=self.config.value_coef,
+                    entropy_coef=self.config.entropy_coef,
+                    max_grad_norm=self.config.max_grad_norm,
+                    device=self.device,
+                    rng=self.rng,
+                )
+            else:
+                metrics = {
+                    "policy_loss": 0.0,
+                    "value_loss": 0.0,
+                    "entropy": 0.0,
+                    "approx_kl": 0.0,
+                    "clip_fraction": 0.0,
+                    "critic_head_grad_norm": 0.0,
+                    "critic_head_weight_norm": 0.0,
+                }
+            ppo_time = perf_counter() - ppo_started
             update_index += 1
             self.timesteps = next_timesteps
-            self._log_row(
+            evaluation_time = self._log_row(
                 update_index,
                 int(detection_ran),
                 epochs,
                 metrics,
                 controller_event,
                 controller_triggered,
+                rollout_time_seconds=rollout_time,
+                gae_time_seconds=gae_time,
+                detection_time_seconds=detection_time,
+                bootstrap_time_seconds=bootstrap_time,
+                ppo_update_time_seconds=ppo_time,
+                critic_reset_event=reset_critic,
+                critic_reset_time_seconds=critic_reset_time,
+            )
+            self.rows[-1]["update_total_time_seconds"] = (
+                perf_counter() - update_started
             )
             self.rollout_cusum_triggers = 0
+
+    def _critic_reset_due(self, detection_ran: bool) -> bool:
+        """Return true only on the low/non-high to high evidence edge."""
+        if not detection_ran or self.last_detection is None:
+            return False
+        current_level = self.last_detection.evidence_level
+        reset_due = (
+            current_level == "high"
+            and self.previous_detection_level != "high"
+        )
+        self.previous_detection_level = current_level
+        return reset_due
 
     def _select_epochs(
         self,
@@ -569,6 +759,8 @@ class ArenaPPOTrainer:
     ) -> tuple[int, str, bool]:
         if self.schedule_mode == "fixed":
             return self.config.update_epochs, "", False
+        if self.schedule_mode == "fixed_base":
+            return self.config.base_update_epochs, "", False
         if self.schedule_mode == "periodic":
             epochs = self.periodic_controller.epochs_for(next_timesteps)
             triggered = epochs == self.update_schedule.strong_epochs
@@ -585,11 +777,52 @@ class ArenaPPOTrainer:
             triggered = self.last_oracle_level == "high"
             return epochs, "oracle_high" if triggered else self.last_oracle_level, triggered
 
+        if self.schedule_mode == "decision_hold":
+            epochs = self.hold_scheduler.epochs_for(self.last_detection)
+            if not detection_ran or self.last_detection is None:
+                return epochs, "", False
+            if self.last_detection.evidence_level == "high":
+                return epochs, "decision_hold_high", True
+            if self.last_detection.evidence_level == "low":
+                return epochs, "decision_hold_low", False
+            return epochs, "decision_hold_uncertain", False
+
+        if self.schedule_mode == "decision_hold_bounded":
+            epochs = self.bounded_hold_scheduler.epochs_for(self.last_detection)
+            if not detection_ran or self.last_detection is None:
+                return epochs, "", False
+            if self.last_detection.evidence_level == "high":
+                return epochs, "decision_hold_high", True
+            if self.last_detection.evidence_level == "low":
+                event = (
+                    "decision_hold_safety_update"
+                    if epochs > 0
+                    else "decision_hold_low"
+                )
+                return epochs, event, False
+            return epochs, "decision_hold_uncertain", False
+
+        if self.schedule_mode == "budgeted":
+            epochs = self.budget_scheduler.epochs_for(self.last_detection)
+            if not detection_ran or self.last_detection is None:
+                return epochs, "", False
+            if self.last_detection.evidence_level == "high":
+                return epochs, "budgeted_high", True
+            if self.last_detection.evidence_level == "low":
+                event = "budgeted_low" if epochs == 0 else "budgeted_low_update"
+                return epochs, event, False
+            return epochs, "budgeted_uncertain", False
+
         epochs = self.scheduler.epochs_for(self.last_detection)
         if not detection_ran or self.last_detection is None:
             return epochs, "", False
         if self.last_detection.evidence_level == "high":
-            return epochs, "decision_high", True
+            event = (
+                "decision_critic_reset_high"
+                if self.schedule_mode == "decision_critic_reset"
+                else "decision_high"
+            )
+            return epochs, event, True
         return epochs, self.last_detection.evidence_level, False
 
     def _collect_rollout(self, steps: int) -> tuple[RolloutBatch, float]:
@@ -691,7 +924,13 @@ class ArenaPPOTrainer:
             self.rollout_cusum_triggers = 1
 
     def _maybe_detect(self) -> bool:
-        if self.schedule_mode != "decision":
+        if self.schedule_mode not in {
+            "decision",
+            "decision_critic_reset",
+            "decision_hold",
+            "decision_hold_bounded",
+            "budgeted",
+        }:
             return False
         if self.steps_since_detection < self.config.monitor_interval:
             return False
@@ -738,7 +977,16 @@ class ArenaPPOTrainer:
         metrics: Dict[str, float],
         controller_event: str,
         controller_triggered: bool,
-    ) -> None:
+        *,
+        rollout_time_seconds: float,
+        gae_time_seconds: float,
+        detection_time_seconds: float,
+        bootstrap_time_seconds: float,
+        ppo_update_time_seconds: float,
+        critic_reset_event: bool,
+        critic_reset_time_seconds: float,
+    ) -> float:
+        evaluation_started = perf_counter()
         rewards, transitions = self.env.model_at()
         exact_value = exact_policy_value(
             self.model,
@@ -748,6 +996,7 @@ class ArenaPPOTrainer:
             int(self.env.protocol["initial_state"]),
             self.device,
         )
+        evaluation_time = perf_counter() - evaluation_started
         detection = self.last_detection
         row = {
             "update": update,
@@ -789,9 +1038,20 @@ class ArenaPPOTrainer:
             if self.schedule_mode == "oracle"
             else "",
             "ppo_epochs": epochs,
+            "ppo_update_ran": int(epochs > 0),
+            "critic_reset_events": int(critic_reset_event),
+            "critic_reset_count": self.critic_reset_count,
+            "critic_reset_time_seconds": critic_reset_time_seconds,
+            "rollout_time_seconds": rollout_time_seconds,
+            "gae_time_seconds": gae_time_seconds,
+            "detection_time_seconds": detection_time_seconds,
+            "bootstrap_time_seconds": bootstrap_time_seconds,
+            "ppo_update_time_seconds": ppo_update_time_seconds,
+            "policy_evaluation_time_seconds": evaluation_time,
             **metrics,
         }
         self.rows.append(row)
+        return evaluation_time
 
     def write_log(self, path: Path) -> None:
         if not self.rows:
@@ -821,7 +1081,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--scenario", choices=SCENARIOS, default="local_flip")
     parser.add_argument(
         "--schedule",
-        choices=["fixed", "periodic", "drift", "decision", "oracle"],
+        choices=[
+            "fixed",
+            "fixed_base",
+            "periodic",
+            "drift",
+            "decision",
+            "decision_critic_reset",
+            "decision_hold",
+            "decision_hold_bounded",
+            "budgeted",
+            "oracle",
+        ],
         default="decision",
     )
     parser.add_argument("--timesteps", type=int, default=20_000)
@@ -841,11 +1112,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--monitor-min-visits", type=int, default=2)
     parser.add_argument("--bootstrap-samples", type=int, default=60)
     parser.add_argument("--bootstrap-block-length", type=int, default=10)
+    parser.add_argument("--critic-reset-fraction", type=float, default=0.5)
     parser.add_argument("--periodic-interval", type=int, default=1_024)
     parser.add_argument("--cusum-threshold", type=float, default=1.0)
     parser.add_argument("--cusum-allowance", type=float, default=0.1)
     parser.add_argument("--cusum-warmup", type=int, default=4)
     parser.add_argument("--cusum-baseline-rate", type=float, default=0.05)
+    parser.add_argument("--max-hold-rounds", type=int, default=4)
     parser.add_argument("--device", choices=["cpu", "cuda", "auto"], default="cpu")
     parser.add_argument("--load-checkpoint", type=Path, default=None)
     parser.add_argument("--checkpoint", type=Path, default=None)
@@ -886,11 +1159,13 @@ def main() -> None:
         monitor_min_visits=args.monitor_min_visits,
         bootstrap_samples=args.bootstrap_samples,
         bootstrap_block_length=args.bootstrap_block_length,
+        critic_reset_fraction=args.critic_reset_fraction,
         periodic_interval=args.periodic_interval,
         cusum_threshold=args.cusum_threshold,
         cusum_allowance=args.cusum_allowance,
         cusum_warmup=args.cusum_warmup,
         cusum_baseline_rate=args.cusum_baseline_rate,
+        max_hold_rounds=args.max_hold_rounds,
         device=args.device,
     )
     trainer = ArenaPPOTrainer(

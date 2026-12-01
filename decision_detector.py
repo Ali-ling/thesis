@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Iterable, Optional, Sequence
+from time import perf_counter
 
 import numpy as np
 
@@ -114,6 +115,8 @@ class DetectionResult:
     valid_bootstrap_samples: int
     bootstrap_impacts: np.ndarray
     config: DetectorConfig
+    point_time_seconds: float = 0.0
+    bootstrap_time_seconds: float = 0.0
 
     @property
     def confirmed_flip_states(self) -> list[int]:
@@ -126,6 +129,10 @@ class DetectionResult:
     @property
     def bootstrap_valid(self) -> bool:
         return self.valid_bootstrap_samples >= self.config.min_valid_bootstrap_samples
+
+    @property
+    def total_time_seconds(self) -> float:
+        return self.point_time_seconds + self.bootstrap_time_seconds
 
 
 def _as_record_array(
@@ -255,6 +262,128 @@ def moving_block_indices(
     return indices[:sample_count]
 
 
+def _batched_bootstrap_impacts(
+    reference: np.ndarray,
+    recent: np.ndarray,
+    config: DetectorConfig,
+) -> np.ndarray:
+    """Evaluate many empirical Bellman models in one vectorized pass."""
+    batch_count, sample_count, _ = reference.shape
+    batch_index = np.arange(batch_count, dtype=np.int64)[:, None]
+
+    def estimate(data: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        states = data[:, :, 0].astype(np.int64)
+        actions = data[:, :, 1].astype(np.int64)
+        rewards_observed = data[:, :, 2]
+        next_states = data[:, :, 3].astype(np.int64)
+        state_action = batch_index * config.n_states * config.n_actions
+        state_action = state_action + states * config.n_actions + actions
+        transition_index = (
+            (batch_index * config.n_states + states) * config.n_actions
+            + actions
+        ) * config.n_states + next_states
+        cell_count = batch_count * config.n_states * config.n_actions
+        counts = np.bincount(
+            state_action.reshape(-1),
+            minlength=cell_count,
+        ).reshape(batch_count, config.n_states, config.n_actions).astype(
+            np.float64
+        )
+        reward_sum = np.bincount(
+            state_action.reshape(-1),
+            weights=rewards_observed.reshape(-1),
+            minlength=cell_count,
+        ).reshape(batch_count, config.n_states, config.n_actions)
+        transition_counts = np.bincount(
+            transition_index.reshape(-1),
+            minlength=cell_count * config.n_states,
+        ).reshape(
+            batch_count,
+            config.n_states,
+            config.n_actions,
+            config.n_states,
+        ).astype(np.float64)
+
+        rewards = np.divide(
+            reward_sum,
+            counts,
+            out=np.zeros_like(reward_sum),
+            where=counts > 0.0,
+        )
+        denominator = counts + config.transition_smoothing * config.n_states
+        transitions = np.where(
+            counts[:, :, :, None] > 0.0,
+            (
+                transition_counts
+                + config.transition_smoothing
+            )
+            / denominator[:, :, :, None],
+            1.0 / config.n_states,
+        )
+
+        policy = np.zeros((batch_count, config.n_states), dtype=np.int64)
+        identity = np.eye(config.n_states, dtype=np.float64)
+        q_values = np.zeros(
+            (batch_count, config.n_states, config.n_actions),
+            dtype=np.float64,
+        )
+        state_indices = np.arange(config.n_states)
+        for _ in range(config.bellman_solver_max_iterations):
+            policy_rewards = rewards[
+                np.arange(batch_count)[:, None],
+                state_indices[None, :],
+                policy,
+            ]
+            policy_transitions = np.take_along_axis(
+                transitions,
+                policy[:, :, None, None],
+                axis=2,
+            )[:, :, 0, :]
+            values = np.linalg.solve(
+                identity[None, :, :]
+                - config.gamma * policy_transitions,
+                policy_rewards[:, :, None],
+            )[:, :, 0]
+            q_values = rewards + config.gamma * np.einsum(
+                "bsan,bn->bsa",
+                transitions,
+                values,
+            )
+            improved_policy = np.argmax(q_values, axis=2).astype(np.int64)
+            if np.array_equal(improved_policy, policy):
+                break
+            policy = improved_policy
+        else:
+            raise RuntimeError("batched empirical Bellman solver did not converge")
+
+        action_values = np.argmax(q_values, axis=2)
+        q_gaps = np.max(q_values, axis=2) - np.min(q_values, axis=2)
+        tie_states = q_gaps <= config.tie_tolerance
+        state_ready = np.all(
+            counts >= config.min_visits_per_state_action,
+            axis=2,
+        )
+        return state_ready, action_values, tie_states
+
+    reference_ready, reference_actions, reference_ties = estimate(reference)
+    recent_ready, recent_actions, recent_ties = estimate(recent)
+    determined = reference_ready & recent_ready
+    comparable = determined & ~(reference_ties | recent_ties)
+    confirmed_flip = comparable & (reference_actions != recent_actions)
+
+    states = recent[:, :, 0].astype(np.int64)
+    occupancy_index = batch_index * config.n_states + states
+    occupancy_counts = np.bincount(
+        occupancy_index.reshape(-1),
+        minlength=batch_count * config.n_states,
+    ).reshape(batch_count, config.n_states).astype(np.float64)
+    occupancy = occupancy_counts / np.maximum(
+        occupancy_counts.sum(axis=1, keepdims=True),
+        1.0,
+    )
+    return np.einsum("bs,bs->b", occupancy, confirmed_flip.astype(np.float64))
+
+
 class DecisionChangeDetector:
     """Estimate action flips and decision impact from two adjacent windows."""
 
@@ -273,15 +402,20 @@ class DecisionChangeDetector:
 
         ref_data = _as_record_array(reference_records, self.config)
         recent_data = _as_record_array(recent_records, self.config)
+        point_started = perf_counter()
         point = self._detect_from_arrays(ref_data, recent_data)
+        point_time = perf_counter() - point_started
 
         bootstrap_impacts = np.empty(0, dtype=np.float64)
+        bootstrap_time = 0.0
         if run_bootstrap:
+            bootstrap_started = perf_counter()
             bootstrap_impacts = self._bootstrap(
                 ref_data,
                 recent_data,
                 point.impact,
             )
+            bootstrap_time = perf_counter() - bootstrap_started
         lower, upper = self._confidence_bounds(
             point.impact,
             bootstrap_impacts,
@@ -312,6 +446,8 @@ class DecisionChangeDetector:
             valid_bootstrap_samples=int(bootstrap_impacts.size),
             bootstrap_impacts=bootstrap_impacts,
             config=self.config,
+            point_time_seconds=point_time,
+            bootstrap_time_seconds=bootstrap_time,
         )
 
     def _detect_from_arrays(self, reference: np.ndarray, recent: np.ndarray) -> DetectionResult:
@@ -357,27 +493,33 @@ class DecisionChangeDetector:
         point_impact: float,
     ) -> np.ndarray:
         rng = np.random.default_rng(self.config.random_seed)
-        impacts: list[float] = []
-        for _ in range(self.config.bootstrap_samples):
-            ref_indices = moving_block_indices(
-                reference.shape[0],
-                self.config.bootstrap_block_length,
-                rng,
-            )
-            recent_indices = moving_block_indices(
-                recent.shape[0],
-                self.config.bootstrap_block_length,
-                rng,
-            )
-            replicate = self._detect_from_arrays(
-                reference[ref_indices],
-                recent[recent_indices],
-            )
-            impacts.append(replicate.impact)
-
-        if not impacts:
-            impacts.append(point_impact)
-        return np.asarray(impacts, dtype=np.float64)
+        reference_indices = np.stack(
+            [
+                moving_block_indices(
+                    reference.shape[0],
+                    self.config.bootstrap_block_length,
+                    rng,
+                )
+                for _ in range(self.config.bootstrap_samples)
+            ]
+        )
+        recent_indices = np.stack(
+            [
+                moving_block_indices(
+                    recent.shape[0],
+                    self.config.bootstrap_block_length,
+                    rng,
+                )
+                for _ in range(self.config.bootstrap_samples)
+            ]
+        )
+        if reference_indices.size == 0:
+            return np.asarray([point_impact], dtype=np.float64)
+        return _batched_bootstrap_impacts(
+            reference[reference_indices],
+            recent[recent_indices],
+            self.config,
+        )
 
     def _confidence_bounds(self, point: float, samples: np.ndarray) -> tuple[float, float]:
         if samples.size == 0:

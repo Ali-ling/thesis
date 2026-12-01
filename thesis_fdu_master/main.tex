@@ -1,0 +1,52 @@
+% !TEX program = xelatex
+% 复旦大学数学科学学院研究生学位论文模板（硕士学位）
+% 编译顺序：xelatex -> biber -> xelatex -> xelatex
+\PassOptionsToPackage{
+  sorting=none,
+  gblanorder=chineseahead,
+  sortlocale=zh__pinyin
+}{biblatex}
+\documentclass[type=master,twoside]{fduthesis}
+
+\input{setup}
+
+\begin{document}
+
+\frontmatter
+
+\tableofcontents
+\listoffigures
+\listoftables
+
+\input{contents/abstract}
+\input{contents/notation}
+
+\mainmatter
+
+\include{contents/chapter1}
+\include{contents/chapter2}
+\include{contents/chapter3}
+\include{contents/chapter4}
+\include{contents/chapter5}
+\include{contents/chapter6}
+
+\appendix
+\include{contents/appendix}
+
+\backmatter
+
+\printbibliography
+
+\begin{acknowledgements}
+  感谢导师在选题、统计设计、实验规范和论文写作方面给予的指导。感谢课题组同学在代码检查、结果复核和论文讨论中提供的帮助。感谢 KuaiRand、Open Bandit、Flappy Bird Gymnasium 与 Stable-Baselines3 等公开数据和开源工具的开发者及维护者。最后，感谢家人在研究生阶段给予的理解与支持。
+\end{acknowledgements}
+
+\chapter*{攻读硕士学位期间的研究成果}
+\addcontentsline{toc}{chapter}{\normalfont\sffamily 攻读硕士学位期间的研究成果}
+
+\begin{enumerate}
+  \item 本文相关代码、实验协议、汇总结果与复现说明已整理于本项目仓库。
+  \item 正式发表、录用或投稿成果：待补充。
+\end{enumerate}
+
+\end{document}

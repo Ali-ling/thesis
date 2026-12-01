@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import torch
@@ -15,6 +16,7 @@ from train_ppo_arena import (
     compute_gae,
     exact_policy_value,
     save_checkpoint,
+    soft_reset_critic_head,
 )
 
 
@@ -78,6 +80,12 @@ class ArenaPPOTest(unittest.TestCase):
         self.assertTrue(any(int(row["detection_ran"]) == 1 for row in trainer.rows))
         self.assertTrue(
             any(isinstance(row["evidence_level"], str) and row["evidence_level"] for row in trainer.rows)
+        )
+        self.assertTrue(
+            all(float(row["update_total_time_seconds"]) > 0.0 for row in trainer.rows)
+        )
+        self.assertTrue(
+            all(float(row["detection_time_seconds"]) >= 0.0 for row in trainer.rows)
         )
 
         root = Path("results/test_ppo_arena")
@@ -161,6 +169,83 @@ class ArenaPPOTest(unittest.TestCase):
         self.assertTrue(
             all(row["oracle_level"] in {"low", "uncertain", "high"} for row in trainer.rows)
         )
+
+    def test_soft_reset_only_changes_critic_head_and_clears_its_adam_state(self) -> None:
+        torch.manual_seed(71)
+        model = ArenaActorCritic(state_count=8, action_count=2, hidden_size=16)
+        optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+        observations = torch.eye(8)
+        distribution, values = model.distribution_and_value(observations)
+        (distribution.logits.square().mean() + values.square().mean()).backward()
+        optimizer.step()
+        self.assertTrue(all(parameter in optimizer.state for parameter in model.parameters()))
+
+        actor_before = [parameter.detach().clone() for parameter in model.actor.parameters()]
+        backbone_before = [
+            parameter.detach().clone() for parameter in model.backbone.parameters()
+        ]
+        critic_before = [parameter.detach().clone() for parameter in model.critic.parameters()]
+        global_rng_before = torch.random.get_rng_state().clone()
+        reset_generator = torch.Generator(device="cpu").manual_seed(991)
+
+        soft_reset_critic_head(
+            model,
+            optimizer,
+            fraction=0.5,
+            generator=reset_generator,
+        )
+
+        self.assertTrue(torch.equal(global_rng_before, torch.random.get_rng_state()))
+        for before, after in zip(actor_before, model.actor.parameters()):
+            self.assertTrue(torch.equal(before, after.detach()))
+        for before, after in zip(backbone_before, model.backbone.parameters()):
+            self.assertTrue(torch.equal(before, after.detach()))
+        self.assertTrue(
+            any(
+                not torch.equal(before, after.detach())
+                for before, after in zip(critic_before, model.critic.parameters())
+            )
+        )
+        self.assertTrue(
+            all(parameter not in optimizer.state for parameter in model.critic.parameters())
+        )
+        self.assertTrue(
+            all(
+                parameter in optimizer.state
+                for parameter in list(model.actor.parameters())
+                + list(model.backbone.parameters())
+            )
+        )
+
+    def test_critic_reset_triggers_only_on_high_evidence_edge(self) -> None:
+        config = ArenaPPOConfig(
+            timesteps=16,
+            rollout_steps=8,
+            update_epochs=1,
+            base_update_epochs=1,
+            strong_update_epochs=2,
+            minibatch_size=8,
+            hidden_size=8,
+            seed=83,
+            monitor_window=8,
+            monitor_interval=8,
+            monitor_min_visits=1,
+            bootstrap_samples=5,
+            bootstrap_block_length=2,
+        )
+        trainer = ArenaPPOTrainer(
+            config,
+            scenario="stable",
+            schedule_mode="decision_critic_reset",
+        )
+        trainer.last_detection = SimpleNamespace(evidence_level="high")
+
+        self.assertTrue(trainer._critic_reset_due(detection_ran=True))
+        self.assertFalse(trainer._critic_reset_due(detection_ran=True))
+        trainer.last_detection = SimpleNamespace(evidence_level="low")
+        self.assertFalse(trainer._critic_reset_due(detection_ran=True))
+        trainer.last_detection = SimpleNamespace(evidence_level="high")
+        self.assertTrue(trainer._critic_reset_due(detection_ran=True))
 
 
 if __name__ == "__main__":

@@ -62,6 +62,29 @@ class ArenaExperimentOrchestratorTest(unittest.TestCase):
         )
         self.assertEqual(aggregate[0]["runs"], 1)
 
+    def test_summary_counts_held_update_rounds(self) -> None:
+        rows = [
+            {
+                "phase": "base",
+                "timesteps": 100,
+                "exact_policy_value": 10.0,
+                "controller_triggered": 0,
+                "ppo_epochs": 6,
+                "detection_ran": 0,
+            },
+            {
+                "phase": "updated",
+                "timesteps": 200,
+                "exact_policy_value": 9.5,
+                "controller_triggered": 0,
+                "ppo_epochs": 0,
+                "detection_ran": 1,
+            },
+        ]
+        summary = summarize_run(rows, change_step=50, strong_epochs=9)
+        self.assertEqual(summary["hold_updates"], 1)
+        self.assertAlmostEqual(summary["mean_epochs_post_change"], 0.0)
+
     def test_orchestrator_runs_matched_methods_from_shared_checkpoint(self) -> None:
         args = Namespace(
             seed=41,
@@ -93,12 +116,12 @@ class ArenaExperimentOrchestratorTest(unittest.TestCase):
         detailed, aggregate = run_experiments(
             seeds=[41],
             scenarios=["local_flip"],
-            methods=["fixed", "decision"],
+            methods=["fixed", "decision", "decision_hold", "budgeted"],
             args=args,
         )
 
-        self.assertEqual(len(detailed), 2)
-        self.assertEqual(len(aggregate), 2)
+        self.assertEqual(len(detailed), 4)
+        self.assertEqual(len(aggregate), 4)
         self.assertTrue((args.output_dir / "pilot_runs.csv").exists())
         self.assertTrue((args.output_dir / "pilot_summary.csv").exists())
         self.assertTrue((args.output_dir / "seed_41_pretrained.pt").exists())

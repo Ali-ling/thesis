@@ -6,8 +6,10 @@ import unittest
 
 from decision_detector import DecisionChangeDetector, DetectorConfig, TransitionRecord
 from update_scheduler import (
+    BudgetedEvidenceScheduler,
     CusumDriftController,
     EvidenceDrivenScheduler,
+    EvidenceHoldScheduler,
     PeriodicUpdateController,
     UpdateSchedule,
 )
@@ -72,6 +74,37 @@ class EvidenceDrivenSchedulerTest(unittest.TestCase):
     def test_schedule_order_is_enforced(self) -> None:
         with self.assertRaises(ValueError):
             UpdateSchedule(base_epochs=6, standard_epochs=3, strong_epochs=9)
+
+    def test_evidence_hold_scheduler_skips_low_evidence_updates(self) -> None:
+        scheduler = EvidenceHoldScheduler(UpdateSchedule(3, 6, 9))
+        self.assertEqual(scheduler.epochs_for_level("low"), 0)
+        self.assertEqual(scheduler.epochs_for_level("uncertain"), 6)
+        self.assertEqual(scheduler.epochs_for_level("high"), 9)
+        self.assertEqual(scheduler.epochs_for(None), 6)
+
+    def test_bounded_hold_forces_a_safety_update(self) -> None:
+        scheduler = EvidenceHoldScheduler(
+            UpdateSchedule(3, 6, 9),
+            max_hold_rounds=2,
+        )
+        self.assertEqual(scheduler.epochs_for_level("low"), 0)
+        self.assertEqual(scheduler.epochs_for_level("low"), 0)
+        self.assertEqual(scheduler.epochs_for_level("low"), 6)
+        self.assertEqual(scheduler.epochs_for_level("low"), 0)
+
+    def test_budgeted_scheduler_never_exceeds_total_budget(self) -> None:
+        scheduler = BudgetedEvidenceScheduler(
+            total_budget=5,
+            schedule=UpdateSchedule(3, 6, 9),
+        )
+
+        class Result:
+            def __init__(self, evidence_level: str) -> None:
+                self.evidence_level = evidence_level
+
+        self.assertEqual(scheduler.epochs_for(Result("high")), 5)
+        self.assertEqual(scheduler.epochs_for(Result("high")), 0)
+        self.assertEqual(scheduler.remaining_budget, 0)
 
     def test_periodic_controller_triggers_once_per_interval(self) -> None:
         controller = PeriodicUpdateController(

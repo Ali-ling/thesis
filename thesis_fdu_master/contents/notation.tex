@@ -1,0 +1,24 @@
+% !TEX root = ../main.tex
+
+\begin{notation}[ll]
+  $\mathcal S,\mathcal A$ & 状态空间与动作空间 \\
+  $P_t(s'\mid s,a)$ & 时刻 $t$ 的状态转移概率 \\
+  $R_t(s,a)$ & 时刻 $t$ 的即时奖励 \\
+  $\gamma$ & 折扣因子 \\
+  $\pi(a\mid s)$ & 随机策略 \\
+  $d_t^\pi(s)$ & 当前策略的状态占用分布 \\
+  $Q_t^\pi(s,a)$ & 当前策略的动作价值 \\
+  $Q_t^*(s,a)$ & 最优动作价值 \\
+  $V_t^\pi(s),\widehat V_t(s)$ & 状态价值及其估计 \\
+  $W_{\mathrm{ref}},W_{\mathrm{rec}}$ & 参考窗口与近期窗口 \\
+  $H$ & 单个窗口长度 \\
+  $I_t$ & 状态占用加权决策影响比例 \\
+  $\mathcal U_t$ & 未决质量 \\
+  $L_t$ & 决策影响的置信下界 \\
+  $S_t$ & CUSUM 累积统计量 \\
+  $k,h$ & CUSUM 允许量与阈值 \\
+  $K_t$ & 每轮 rollout 的 PPO 优化 epoch 数 \\
+  $\theta_t$ & 策略网络参数 \\
+  $\phi_t$ & critic 输出头参数 \\
+  $\alpha$ & critic 头软重置混合比例 \\
+\end{notation}
