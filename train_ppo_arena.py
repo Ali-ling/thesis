@@ -23,12 +23,18 @@ from __future__ import annotations
 import argparse
 import csv
 import gzip
+import os
 import random
 from collections import deque
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from time import perf_counter
 from typing import Deque, Dict, Optional
+
+# The analysis environment can preload a second Intel OpenMP runtime. The
+# arena experiment itself uses only PyTorch on CPU, so allow the two runtime
+# copies to coexist in this single-purpose training process.
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 import numpy as np
 import torch
@@ -56,6 +62,7 @@ SCENARIOS = [
     "stable",
     "reward_shift",
     "transition_shift",
+    "hybrid_shift",
     "global_flip",
     "local_flip",
     "gradual_flip",
@@ -87,6 +94,13 @@ class ArenaPPOConfig:
     bootstrap_samples: int = 60
     bootstrap_block_length: int = 10
     critic_reset_fraction: float = 0.5
+    local_weight_beta: float = 2.0
+    local_anchor_coef: float = 1.0
+    trust_base_kl: float = 0.010
+    trust_uncertain_span: float = 0.040
+    trust_high_span: float = 0.090
+    trust_penalty_coef: float = 0.5
+    trust_dual_lr: float = 0.05
     periodic_interval: int = 1_024
     cusum_threshold: float = 1.0
     cusum_allowance: float = 0.1
@@ -123,6 +137,20 @@ class ArenaPPOConfig:
             raise ValueError("behavior_epsilon must be in [0, 1)")
         if not 0.0 < self.critic_reset_fraction <= 1.0:
             raise ValueError("critic_reset_fraction must be in (0, 1]")
+        if self.local_weight_beta < 0.0:
+            raise ValueError("local_weight_beta cannot be negative")
+        if self.local_anchor_coef < 0.0:
+            raise ValueError("local_anchor_coef cannot be negative")
+        if self.trust_base_kl < 0.0:
+            raise ValueError("trust_base_kl cannot be negative")
+        if self.trust_uncertain_span < 0.0:
+            raise ValueError("trust_uncertain_span cannot be negative")
+        if self.trust_high_span < 0.0:
+            raise ValueError("trust_high_span cannot be negative")
+        if self.trust_penalty_coef < 0.0:
+            raise ValueError("trust_penalty_coef cannot be negative")
+        if self.trust_dual_lr < 0.0:
+            raise ValueError("trust_dual_lr cannot be negative")
         if not (
             self.base_update_epochs
             <= self.update_epochs
@@ -237,6 +265,51 @@ def compute_gae(
     return advantages, advantages + values
 
 
+def decision_local_state_weights(
+    state_occupancy_values: np.ndarray,
+    target_mask: np.ndarray,
+    *,
+    beta: float,
+) -> np.ndarray:
+    """Return normalized state weights emphasizing high-impact target states."""
+    occupancy = np.asarray(state_occupancy_values, dtype=np.float64)
+    mask = np.asarray(target_mask, dtype=bool)
+    if occupancy.ndim != 1 or occupancy.shape != mask.shape:
+        raise ValueError("occupancy and target mask must be equal-length vectors")
+    if beta < 0.0:
+        raise ValueError("beta cannot be negative")
+    raw = occupancy * mask.astype(np.float64)
+    maximum = float(np.max(raw)) if raw.size else 0.0
+    if maximum <= 0.0:
+        return np.ones_like(occupancy)
+    return 1.0 + beta * raw / maximum
+
+
+def evidence_state_kl_budgets(
+    confidence: np.ndarray,
+    evidence_level: str,
+    *,
+    base_kl: float,
+    uncertain_span: float,
+    high_span: float,
+) -> np.ndarray:
+    """Map state-level flip confidence to per-state KL budgets."""
+    values = np.asarray(confidence, dtype=np.float64)
+    if values.ndim != 1:
+        raise ValueError("confidence must be a vector")
+    if np.any((values < 0.0) | (values > 1.0)):
+        raise ValueError("confidence must lie in [0, 1]")
+    if evidence_level == "high":
+        span = high_span
+    elif evidence_level == "uncertain":
+        span = uncertain_span
+    elif evidence_level == "low":
+        span = 0.0
+    else:
+        raise ValueError(f"unknown evidence level: {evidence_level}")
+    return base_kl + span * values
+
+
 def ppo_update(
     model: ArenaActorCritic,
     optimizer: torch.optim.Optimizer,
@@ -250,6 +323,14 @@ def ppo_update(
     max_grad_norm: float,
     device: torch.device,
     rng: np.random.Generator,
+    policy_state_weights: Optional[np.ndarray] = None,
+    anchor_reference_probabilities: Optional[np.ndarray] = None,
+    anchor_state_mask: Optional[np.ndarray] = None,
+    anchor_coef: float = 0.0,
+    trust_reference_probabilities: Optional[np.ndarray] = None,
+    trust_state_kl_budgets: Optional[np.ndarray] = None,
+    trust_penalty_coef: float = 0.0,
+    trust_dual_lr: float = 0.0,
 ) -> Dict[str, float]:
     advantages = (batch.advantages - batch.advantages.mean()) / (
         batch.advantages.std() + 1e-8
@@ -264,9 +345,43 @@ def ppo_update(
         "clip_fraction": [],
         "critic_head_grad_norm": [],
         "critic_head_weight_norm": [],
+        "anchor_kl": [],
+        "local_weight_mean": [],
+        "trust_max_violation": [],
+        "trust_mean_lambda": [],
+        "trust_mean_state_kl": [],
     }
+    state_count = int(batch.observations.shape[1])
+    state_observations = torch.eye(
+        state_count,
+        dtype=torch.float32,
+        device=device,
+    )
+    trust_lambdas = torch.zeros(
+        state_count,
+        dtype=torch.float32,
+        device=device,
+    )
+    trust_reference = (
+        torch.as_tensor(
+            trust_reference_probabilities,
+            dtype=torch.float32,
+            device=device,
+        )
+        if trust_reference_probabilities is not None
+        else None
+    )
+    trust_budgets = (
+        torch.as_tensor(
+            trust_state_kl_budgets,
+            dtype=torch.float32,
+            device=device,
+        )
+        if trust_state_kl_budgets is not None
+        else None
+    )
 
-    for _ in range(epochs):
+    for epoch_index in range(epochs):
         indices = rng.permutation(sample_count)
         for start in range(0, sample_count, size):
             selected = indices[start : start + size]
@@ -304,10 +419,89 @@ def ppo_update(
                 torch.clamp(ratio, 1.0 - clip_range, 1.0 + clip_range)
                 * selected_advantages
             )
-            policy_loss = -torch.min(unclipped, clipped).mean()
+            policy_terms = -torch.min(unclipped, clipped)
+            if policy_state_weights is not None:
+                state_indices = torch.argmax(observations, dim=1)
+                state_weights = torch.as_tensor(
+                    policy_state_weights,
+                    dtype=torch.float32,
+                    device=device,
+                )[state_indices]
+                policy_loss = (policy_terms * state_weights).sum() / (
+                    state_weights.sum().clamp_min(1e-8)
+                )
+            else:
+                state_weights = torch.ones(
+                    len(selected),
+                    dtype=torch.float32,
+                    device=device,
+                )
+                policy_loss = policy_terms.mean()
             value_loss = 0.5 * (returns - values).pow(2).mean()
             entropy = distribution.entropy().mean()
             loss = policy_loss + value_coef * value_loss - entropy_coef * entropy
+            anchor_kl = torch.zeros((), dtype=torch.float32, device=device)
+            if (
+                anchor_reference_probabilities is not None
+                and anchor_state_mask is not None
+                and anchor_coef > 0.0
+            ):
+                state_indices = torch.argmax(observations, dim=1)
+                reference = torch.as_tensor(
+                    anchor_reference_probabilities,
+                    dtype=torch.float32,
+                    device=device,
+                )[state_indices]
+                mask = torch.as_tensor(
+                    anchor_state_mask,
+                    dtype=torch.float32,
+                    device=device,
+                )[state_indices]
+                current_log_probabilities = torch.log_softmax(
+                    distribution.logits,
+                    dim=-1,
+                )
+                kl_per_sample = (
+                    reference
+                    * (
+                        torch.log(reference.clamp_min(1e-12))
+                        - current_log_probabilities
+                    )
+                ).sum(dim=-1)
+                anchor_kl = (kl_per_sample * mask).sum() / mask.sum().clamp_min(1.0)
+                loss = loss + anchor_coef * anchor_kl
+            trust_violation = torch.zeros((), dtype=torch.float32, device=device)
+            trust_mean_state_kl = torch.zeros(
+                (),
+                dtype=torch.float32,
+                device=device,
+            )
+            if (
+                trust_reference is not None
+                and trust_budgets is not None
+                and trust_penalty_coef > 0.0
+            ):
+                state_distribution, _ = model.distribution_and_value(
+                    state_observations
+                )
+                current_state_log_probabilities = torch.log_softmax(
+                    state_distribution.logits,
+                    dim=-1,
+                )
+                state_kl = (
+                    trust_reference
+                    * (
+                        torch.log(trust_reference.clamp_min(1e-12))
+                        - current_state_log_probabilities
+                    )
+                ).sum(dim=-1)
+                trust_violation = (state_kl - trust_budgets).clamp_min(0.0)
+                loss = (
+                    loss
+                    + trust_penalty_coef * trust_violation.pow(2).sum()
+                    + (trust_lambdas * trust_violation).sum()
+                )
+                trust_mean_state_kl = state_kl.mean()
 
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
@@ -340,6 +534,43 @@ def ppo_update(
                 )
                 ** 0.5
             )
+            metrics["anchor_kl"].append(float(anchor_kl.detach().cpu()))
+            metrics["local_weight_mean"].append(
+                float(state_weights.detach().mean().cpu())
+            )
+            metrics["trust_max_violation"].append(
+                float(trust_violation.detach().max().cpu())
+            )
+            metrics["trust_mean_lambda"].append(
+                float(trust_lambdas.mean().cpu())
+            )
+            metrics["trust_mean_state_kl"].append(
+                float(trust_mean_state_kl.detach().cpu())
+            )
+        if (
+            trust_reference is not None
+            and trust_budgets is not None
+            and trust_dual_lr > 0.0
+        ):
+            with torch.no_grad():
+                state_distribution, _ = model.distribution_and_value(
+                    state_observations
+                )
+                current_state_log_probabilities = torch.log_softmax(
+                    state_distribution.logits,
+                    dim=-1,
+                )
+                state_kl = (
+                    trust_reference
+                    * (
+                        torch.log(trust_reference.clamp_min(1e-12))
+                        - current_state_log_probabilities
+                    )
+                ).sum(dim=-1)
+                trust_lambdas = (
+                    trust_lambdas
+                    + trust_dual_lr * (state_kl - trust_budgets)
+                ).clamp_min(0.0)
     return {key: float(np.mean(values)) for key, values in metrics.items()}
 
 
@@ -372,6 +603,27 @@ def exact_policy_value(
         policy_rewards,
     )
     return float(values[int(initial_state)])
+
+
+def policy_action_probabilities(
+    model: ArenaActorCritic,
+    state_count: int,
+    device: torch.device,
+) -> np.ndarray:
+    """Evaluate the policy for every one-hot state without changing RNG state."""
+    observations = np.eye(state_count, dtype=np.float32)
+    was_training = model.training
+    model.eval()
+    with torch.no_grad():
+        distribution, _ = model.distribution_and_value(
+            torch.as_tensor(observations, device=device)
+        )
+        probabilities = distribution.probs.detach().cpu().numpy().astype(
+            np.float64
+        )
+    if was_training:
+        model.train()
+    return probabilities
 
 
 def soft_reset_critic_head(
@@ -476,6 +728,7 @@ class ArenaPPOTrainer:
         schedule_mode: str,
         checkpoint_input: Optional[Path] = None,
         update_schedule: Optional[UpdateSchedule] = None,
+        protocol_path: Optional[Path] = None,
     ) -> None:
         if scenario not in SCENARIOS:
             raise ValueError(f"unknown scenario: {scenario}")
@@ -486,6 +739,12 @@ class ArenaPPOTrainer:
             "drift",
             "decision",
             "decision_critic_reset",
+            "decision_local_weight",
+            "random_local_weight",
+            "decision_local_state",
+            "random_local_state",
+            "decision_state_trust",
+            "random_state_trust",
             "decision_hold",
             "decision_hold_bounded",
             "budgeted",
@@ -494,6 +753,9 @@ class ArenaPPOTrainer:
             raise ValueError(
                 "schedule_mode must be 'fixed', 'periodic', 'drift', "
                 "'decision', 'decision_critic_reset', 'decision_hold', "
+                "'decision_local_weight', 'random_local_weight', "
+                "'decision_local_state', 'random_local_state', "
+                "'decision_state_trust', 'random_state_trust', "
                 "'decision_hold_bounded', 'fixed_base', 'budgeted', or 'oracle'"
             )
 
@@ -506,6 +768,7 @@ class ArenaPPOTrainer:
             change_step=config.change_step,
             seed=config.seed,
             emit_oracle_info=False,
+            protocol_path=protocol_path,
         )
         self.state, _ = self.env.reset(
             seed=config.seed,
@@ -560,6 +823,12 @@ class ArenaPPOTrainer:
             enabled=schedule_mode in {
                 "decision",
                 "decision_critic_reset",
+                "decision_local_weight",
+                "random_local_weight",
+                "decision_local_state",
+                "random_local_state",
+                "decision_state_trust",
+                "random_state_trust",
                 "oracle",
             },
             fixed_epochs=config.update_epochs,
@@ -613,6 +882,15 @@ class ArenaPPOTrainer:
             config.seed + 104_729
         )
         self.previous_detection_level: Optional[str] = None
+        self.initial_action_probabilities = policy_action_probabilities(
+            self.model,
+            self.env.n_states,
+            self.device,
+        )
+        self.local_mask_rng = np.random.default_rng(config.seed + 209_759)
+        self.trust_permutation_rng = np.random.default_rng(config.seed + 307_919)
+        self.last_anchor_mask = np.zeros(self.env.n_states, dtype=bool)
+        self.last_local_target_mask = np.zeros(self.env.n_states, dtype=bool)
         if schedule_mode == "oracle":
             reference_rewards, reference_transitions = self.env.model_at(
                 max(0, self.env.change_step - 1)
@@ -692,6 +970,74 @@ class ArenaPPOTrainer:
                 and self.last_detection.evidence_level == "high"
             ):
                 controller_event = "decision_high_persistent"
+            policy_state_weights = None
+            anchor_reference_probabilities = None
+            anchor_state_mask = None
+            local_target_count = 0
+            trust_reference_probabilities = None
+            trust_state_kl_budgets = None
+            trust_mean_confidence = 0.0
+            trust_mean_budget = 0.0
+            if self.schedule_mode in {
+                "decision_local_weight",
+                "random_local_weight",
+                "decision_local_state",
+                "random_local_state",
+            }:
+                local_plan = self._local_adaptation_plan(detection_ran)
+                if local_plan is not None:
+                    (
+                        policy_state_weights,
+                        anchor_reference_probabilities,
+                        anchor_state_mask,
+                        local_target_count,
+                    ) = local_plan
+                    controller_event = (
+                        "decision_local_high"
+                        if self.schedule_mode in {
+                            "decision_local_weight",
+                            "decision_local_state",
+                        }
+                        else "random_local_high"
+                    )
+                elif (
+                    detection_ran
+                    and self.last_detection is not None
+                    and self.last_detection.evidence_level == "high"
+                ):
+                    controller_event = "high_without_local_target"
+            if self.schedule_mode in {
+                "decision_state_trust",
+                "random_state_trust",
+            } and detection_ran and self.last_detection is not None:
+                confidence = self.last_detection.state_flip_ci_lower.copy()
+                if self.schedule_mode == "random_state_trust":
+                    confidence = self.trust_permutation_rng.permutation(
+                        confidence
+                    )
+                trust_state_kl_budgets = evidence_state_kl_budgets(
+                    confidence,
+                    self.last_detection.evidence_level,
+                    base_kl=self.config.trust_base_kl,
+                    uncertain_span=self.config.trust_uncertain_span,
+                    high_span=self.config.trust_high_span,
+                )
+                policy_state_weights = 1.0 + confidence
+                trust_reference_probabilities = policy_action_probabilities(
+                    self.model,
+                    self.env.n_states,
+                    self.device,
+                )
+                trust_mean_confidence = float(np.mean(confidence))
+                trust_mean_budget = float(np.mean(trust_state_kl_budgets))
+                controller_event = (
+                    f"state_trust_{self.last_detection.evidence_level}"
+                    if self.schedule_mode == "decision_state_trust"
+                    else f"random_state_trust_{self.last_detection.evidence_level}"
+                )
+                controller_triggered = (
+                    self.last_detection.evidence_level == "high"
+                )
             ppo_started = perf_counter()
             if epochs > 0:
                 metrics = ppo_update(
@@ -706,6 +1052,14 @@ class ArenaPPOTrainer:
                     max_grad_norm=self.config.max_grad_norm,
                     device=self.device,
                     rng=self.rng,
+                    policy_state_weights=policy_state_weights,
+                    anchor_reference_probabilities=anchor_reference_probabilities,
+                    anchor_state_mask=anchor_state_mask,
+                    anchor_coef=self.config.local_anchor_coef,
+                    trust_reference_probabilities=trust_reference_probabilities,
+                    trust_state_kl_budgets=trust_state_kl_budgets,
+                    trust_penalty_coef=self.config.trust_penalty_coef,
+                    trust_dual_lr=self.config.trust_dual_lr,
                 )
             else:
                 metrics = {
@@ -716,6 +1070,11 @@ class ArenaPPOTrainer:
                     "clip_fraction": 0.0,
                     "critic_head_grad_norm": 0.0,
                     "critic_head_weight_norm": 0.0,
+                    "anchor_kl": 0.0,
+                    "local_weight_mean": 0.0,
+                    "trust_max_violation": 0.0,
+                    "trust_mean_lambda": 0.0,
+                    "trust_mean_state_kl": 0.0,
                 }
             ppo_time = perf_counter() - ppo_started
             update_index += 1
@@ -734,6 +1093,9 @@ class ArenaPPOTrainer:
                 ppo_update_time_seconds=ppo_time,
                 critic_reset_event=reset_critic,
                 critic_reset_time_seconds=critic_reset_time,
+                local_target_count=local_target_count,
+                trust_mean_confidence=trust_mean_confidence,
+                trust_mean_budget=trust_mean_budget,
             )
             self.rows[-1]["update_total_time_seconds"] = (
                 perf_counter() - update_started
@@ -751,6 +1113,73 @@ class ArenaPPOTrainer:
         )
         self.previous_detection_level = current_level
         return reset_due
+
+    def _local_adaptation_plan(
+        self,
+        detection_ran: bool,
+    ) -> Optional[
+        tuple[np.ndarray, np.ndarray, np.ndarray, int]
+    ]:
+        """Construct localized state weights and an unaffected-state anchor."""
+        if (
+            not detection_ran
+            or self.last_detection is None
+        ):
+            return None
+        detection = self.last_detection
+        if self.schedule_mode in {
+            "decision_local_weight",
+            "random_local_weight",
+        }:
+            triggered = detection.evidence_level == "high"
+        else:
+            triggered = bool(
+                np.any(detection.confirmed_flip_mask)
+                and detection.impact >= self.detector.config.delta0
+                and detection.unresolved_mass
+                <= self.detector.config.max_unresolved_mass
+            )
+        if not triggered:
+            return None
+        eligible = ~(detection.unresolved_mask | detection.tie_mask)
+        confirmed = detection.confirmed_flip_mask & eligible
+        target_mask = np.zeros(self.env.n_states, dtype=bool)
+        if self.schedule_mode in {
+            "decision_local_weight",
+            "decision_local_state",
+        }:
+            target_mask = confirmed
+        else:
+            target_count = int(np.sum(confirmed))
+            candidates = np.flatnonzero(eligible)
+            if target_count > 0 and candidates.size > 0:
+                selected = self.local_mask_rng.choice(
+                    candidates,
+                    size=min(target_count, int(candidates.size)),
+                    replace=False,
+                )
+                target_mask[np.asarray(selected, dtype=int)] = True
+        if not np.any(target_mask):
+            return None
+        weights = decision_local_state_weights(
+            detection.state_occupancy,
+            target_mask,
+            beta=self.config.local_weight_beta,
+        )
+        reference_probabilities = policy_action_probabilities(
+            self.model,
+            self.env.n_states,
+            self.device,
+        )
+        anchor_mask = eligible & ~target_mask
+        self.last_anchor_mask = anchor_mask
+        self.last_local_target_mask = target_mask
+        return (
+            weights,
+            reference_probabilities,
+            anchor_mask.astype(np.float32),
+            int(np.sum(target_mask)),
+        )
 
     def _select_epochs(
         self,
@@ -776,6 +1205,66 @@ class ArenaPPOTrainer:
             epochs = self.scheduler.epochs_for_level(self.last_oracle_level)
             triggered = self.last_oracle_level == "high"
             return epochs, "oracle_high" if triggered else self.last_oracle_level, triggered
+
+        if self.schedule_mode in {
+            "decision_local_weight",
+            "random_local_weight",
+            "decision_local_state",
+            "random_local_state",
+        }:
+            if detection_ran and self.last_detection is not None:
+                if self.schedule_mode in {
+                    "decision_local_weight",
+                    "random_local_weight",
+                }:
+                    triggered = self.last_detection.evidence_level == "high"
+                else:
+                    triggered = bool(
+                        np.any(self.last_detection.confirmed_flip_mask)
+                        and self.last_detection.impact
+                        >= self.detector.config.delta0
+                        and self.last_detection.unresolved_mass
+                        <= self.detector.config.max_unresolved_mass
+                    )
+            else:
+                triggered = False
+            if not triggered:
+                return self.config.update_epochs, "", False
+            event = (
+                "decision_local_state"
+                if self.schedule_mode == "decision_local_state"
+                else "random_local_state"
+                if self.schedule_mode == "random_local_state"
+                else "decision_local_high"
+                if self.schedule_mode == "decision_local_weight"
+                else "random_local_high"
+            )
+            return self.config.update_epochs, event, True
+
+        if self.schedule_mode in {
+            "decision_state_trust",
+            "random_state_trust",
+        }:
+            event = (
+                f"state_trust_{self.last_detection.evidence_level}"
+                if self.schedule_mode == "decision_state_trust"
+                and detection_ran
+                and self.last_detection is not None
+                else f"random_state_trust_{self.last_detection.evidence_level}"
+                if self.schedule_mode == "random_state_trust"
+                and detection_ran
+                and self.last_detection is not None
+                else ""
+            )
+            return (
+                self.config.update_epochs,
+                event,
+                bool(
+                    detection_ran
+                    and self.last_detection is not None
+                    and self.last_detection.evidence_level == "high"
+                ),
+            )
 
         if self.schedule_mode == "decision_hold":
             epochs = self.hold_scheduler.epochs_for(self.last_detection)
@@ -927,6 +1416,12 @@ class ArenaPPOTrainer:
         if self.schedule_mode not in {
             "decision",
             "decision_critic_reset",
+            "decision_local_weight",
+            "random_local_weight",
+            "decision_local_state",
+            "random_local_state",
+            "decision_state_trust",
+            "random_state_trust",
             "decision_hold",
             "decision_hold_bounded",
             "budgeted",
@@ -985,6 +1480,9 @@ class ArenaPPOTrainer:
         ppo_update_time_seconds: float,
         critic_reset_event: bool,
         critic_reset_time_seconds: float,
+        local_target_count: int,
+        trust_mean_confidence: float,
+        trust_mean_budget: float,
     ) -> float:
         evaluation_started = perf_counter()
         rewards, transitions = self.env.model_at()
@@ -998,6 +1496,27 @@ class ArenaPPOTrainer:
         )
         evaluation_time = perf_counter() - evaluation_started
         detection = self.last_detection
+        current_action_probabilities = policy_action_probabilities(
+            self.model,
+            self.env.n_states,
+            self.device,
+        )
+        if np.any(self.last_anchor_mask):
+            probability_kl = np.sum(
+                self.initial_action_probabilities
+                * (
+                    np.log(
+                        np.clip(self.initial_action_probabilities, 1e-12, 1.0)
+                    )
+                    - np.log(np.clip(current_action_probabilities, 1e-12, 1.0))
+                ),
+                axis=1,
+            )
+            mean_unchanged_policy_kl = float(
+                np.mean(probability_kl[self.last_anchor_mask])
+            )
+        else:
+            mean_unchanged_policy_kl = 0.0
         row = {
             "update": update,
             "timesteps": self.timesteps,
@@ -1042,6 +1561,12 @@ class ArenaPPOTrainer:
             "critic_reset_events": int(critic_reset_event),
             "critic_reset_count": self.critic_reset_count,
             "critic_reset_time_seconds": critic_reset_time_seconds,
+            "local_target_states": int(local_target_count),
+            "local_weight_beta": self.config.local_weight_beta,
+            "local_anchor_coef": self.config.local_anchor_coef,
+            "trust_mean_confidence": trust_mean_confidence,
+            "trust_mean_budget": trust_mean_budget,
+            "mean_unchanged_policy_kl": mean_unchanged_policy_kl,
             "rollout_time_seconds": rollout_time_seconds,
             "gae_time_seconds": gae_time_seconds,
             "detection_time_seconds": detection_time_seconds,
@@ -1088,6 +1613,12 @@ def parse_args() -> argparse.Namespace:
             "drift",
             "decision",
             "decision_critic_reset",
+            "decision_local_weight",
+            "random_local_weight",
+            "decision_local_state",
+            "random_local_state",
+            "decision_state_trust",
+            "random_state_trust",
             "decision_hold",
             "decision_hold_bounded",
             "budgeted",
@@ -1113,6 +1644,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--bootstrap-samples", type=int, default=60)
     parser.add_argument("--bootstrap-block-length", type=int, default=10)
     parser.add_argument("--critic-reset-fraction", type=float, default=0.5)
+    parser.add_argument("--local-weight-beta", type=float, default=2.0)
+    parser.add_argument("--local-anchor-coef", type=float, default=1.0)
+    parser.add_argument("--trust-base-kl", type=float, default=0.010)
+    parser.add_argument("--trust-uncertain-span", type=float, default=0.040)
+    parser.add_argument("--trust-high-span", type=float, default=0.090)
+    parser.add_argument("--trust-penalty-coef", type=float, default=0.5)
+    parser.add_argument("--trust-dual-lr", type=float, default=0.05)
     parser.add_argument("--periodic-interval", type=int, default=1_024)
     parser.add_argument("--cusum-threshold", type=float, default=1.0)
     parser.add_argument("--cusum-allowance", type=float, default=0.1)
@@ -1120,6 +1658,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--cusum-baseline-rate", type=float, default=0.05)
     parser.add_argument("--max-hold-rounds", type=int, default=4)
     parser.add_argument("--device", choices=["cpu", "cuda", "auto"], default="cpu")
+    parser.add_argument("--protocol-path", type=Path, default=None)
     parser.add_argument("--load-checkpoint", type=Path, default=None)
     parser.add_argument("--checkpoint", type=Path, default=None)
     parser.add_argument("--log-path", type=Path, default=None)
@@ -1160,6 +1699,13 @@ def main() -> None:
         bootstrap_samples=args.bootstrap_samples,
         bootstrap_block_length=args.bootstrap_block_length,
         critic_reset_fraction=args.critic_reset_fraction,
+        local_weight_beta=args.local_weight_beta,
+        local_anchor_coef=args.local_anchor_coef,
+        trust_base_kl=args.trust_base_kl,
+        trust_uncertain_span=args.trust_uncertain_span,
+        trust_high_span=args.trust_high_span,
+        trust_penalty_coef=args.trust_penalty_coef,
+        trust_dual_lr=args.trust_dual_lr,
         periodic_interval=args.periodic_interval,
         cusum_threshold=args.cusum_threshold,
         cusum_allowance=args.cusum_allowance,
@@ -1173,6 +1719,7 @@ def main() -> None:
         scenario=scenario,
         schedule_mode=schedule_mode,
         checkpoint_input=args.load_checkpoint,
+        protocol_path=args.protocol_path,
     )
     trainer.train()
     trainer.write_log(log_path)

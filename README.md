@@ -96,7 +96,7 @@ python3 validate_detector.py \
 运行单元测试：
 
 ```bash
-python3 -m unittest -v test_decision_detector.py test_update_scheduler.py test_ppo_arena.py test_run_arena_experiments.py test_calibrate_ppo_budget.py test_analyze_formal_results.py test_analyze_critic_reset.py
+python3 -m unittest -v test_decision_detector.py test_update_scheduler.py test_ppo_arena.py test_run_arena_experiments.py test_calibrate_ppo_budget.py test_analyze_formal_results.py test_analyze_critic_reset.py test_analyze_local_adaptation.py test_analyze_local_adaptation_v2.py test_analyze_state_trust.py
 python3 -m unittest -v test_kuairand_application.py
 python3 -m unittest -v test_hierarchical_change_monitor.py
 python3 -m unittest -v test_sequential_decision_cusum.py
@@ -294,8 +294,17 @@ validate_detector.py 六场景离线检测验证与 CSV 输出
 train_ppo_arena.py 8 状态 PPO、在线监测和两阶段训练入口
 run_arena_experiments.py 四组方法共享 checkpoint 的实验编排器
 analyze_critic_reset.py critic-reset 开发实验门槛与配对分析
+analyze_local_adaptation.py 局部 PPO 加权 v1 的随机对照分析
+analyze_local_adaptation_v2.py 状态级局部 PPO 加权 v2 的门槛分析
+analyze_state_trust.py 状态级 KL 信赖域与随机置换对照分析
 实验协议_critic可塑性恢复_v1.md critic-reset 冻结开发协议与实现审计
 Critic可塑性恢复开发报告_v1.md critic-reset 开发结果、负结论与停止决定
+实验协议_决策局部优化_v1.md 全局 high 触发的局部适应开发协议
+实验协议_决策局部优化_v2.md 状态级触发的独立局部适应协议
+决策局部优化开发报告_v1.md v1 触发错位与失败结果
+决策局部优化开发报告_v2.md v2 局部加权与随机对照失败结果
+实验协议_证据状态信赖域_v1.md 逐状态置信度和 primal-dual KL 约束协议
+证据状态信赖域开发报告_v1.md 状态级信赖域开发结果与停止决定
 thesis_fdu_master/ 复旦大学硕士论文 LaTeX 工程与已编译 main.pdf
 calibrate_ppo_budget.py 稳定 PPO 预算校准
 inspect_policy.py    动作概率与监测覆盖检查

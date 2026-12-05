@@ -1,0 +1,90 @@
+% !TEX root = ../main.tex
+
+\section{开源游戏版本变化的补充准实验}
+\label{sec:flappy-game}
+
+为进一步检验方法在完整开源游戏引擎实现中的外部合理性，本文构造独立确认的开源游戏准实验。环境为 MIT 许可的 \texttt{flappy-bird-gymnasium==0.4.0}\cite{flappy2024}，使用 12 维结构化状态和“不扇翅/扇翅”两个离散动作，并用 Stable-Baselines3 的 PPO 实现训练\cite{stablebaselines3}。该实验不替代有限状态机制验证，而是补充完整游戏引擎中的版本变化。
+
+固定依赖为
+\begin{align*}
+&\texttt{flappy-bird-gymnasium}=0.4.0,\qquad
+\texttt{gymnasium}=0.29.1,\\
+&\texttt{pygame}=2.5.2,\qquad
+\texttt{stable-baselines3}=2.7.0.
+\end{align*}
+版本分为 baseline、cosmetic、gap92、physics 和 severe。baseline 管缝 100；cosmetic 只改变颜色；gap92 管缝为 92；physics 管缝 90、重力乘以 1.10、扇翅效果乘以 0.95；severe 管缝 70、重力乘以 1.25、扇翅效果乘以 0.80。severe 只作检测压力测试。
+
+开发种子为 20273311--20273313，独立确认种子为 20273401--20273410。每个确认种子先训练 200,000 步 PPO，并在 30 个评价回合检查能力门槛。确认平均通过管道数 1.710，最小值 1.533；至少通过一个管道的平均回合比例 97.7\%，最低种子 90.0\%，全部满足 mean score $\ge1$、$P(\text{score}\ge1)\ge0.60$。
+
+对实际快照 $s$，分别对“不扇翅”和“扇翅”模拟 12 步，后续控制由固定启发式策略完成，得到短程动作价值代理 $\widehat Q_h(s,a)$。在同一 baseline 快照集合上比较当前版本与 baseline 的 $\argmax_a\widehat Q_h(s,a)$。该量不是无限期 $Q^*$，但比独立训练策略之间的动作差异更接近本文的决策影响定义。
+
+\begin{table}[!htbp]
+  \centering
+  \caption{游戏版本的动作价值影响与基线得分}
+  \label{tab:flappy-versions}
+  \begin{tabular}{@{}lrrr@{}}
+    \toprule
+    游戏版本 & 平均动作价值影响 & 95\% 区间 & baseline 平均得分 \\
+    \midrule
+    baseline & 0.0000 & [0.0000, 0.0000] & 1.770 \\
+    cosmetic & 0.0000 & [0.0000, 0.0000] & 1.770 \\
+    gap92 & 0.0370 & [0.0273, 0.0467] & 1.557 \\
+    physics & 0.0411 & [0.0350, 0.0472] & 0.517 \\
+    severe & 0.0793 & [0.0632, 0.0954] & 0.000 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+纯外观版本没有动作价值变化；局部、物理和严重规则变化的影响依次升高，同时 baseline 策略得分下降。该结果支持“游戏更新需要看是否改变动作排序，而不只是看外观或代码差异”。
+
+检测器每个 PPO block 记录最多 128 个游戏快照，对快照执行 2000 次 bootstrap，低阈值 0.01、高阈值 0.04、CUSUM 允许量 0.005、阈值 0.02。参数在开发阶段冻结。确认阶段变化前告警 0/10；weak gap92 高影响告警检出 4/10，physics 10/10，physics 平均首次告警在规则变化后 0.8 个 block。弱局部变化容易落在不确定区。
+
+作为早期补充实验，联合 epoch 调度从同一 baseline checkpoint 执行版本序列。fixed 每 block 固定 6 epochs、学习率 $3\times10^{-4}$、熵系数 0.01、clip range 0.20。adaptive 在低阶段使用 3 epochs；高阶段使用 9 epochs，并把学习率提高到 $4\times10^{-4}$、熵系数提高到 0.015、clip range 提高到 0.22。最终平均得分为
+\[
+\mathrm{fixed}=1.2167,\qquad\mathrm{adaptive}=1.1833,
+\]
+配对差 $-0.0333$，95\% 区间 $[-0.4587,0.3920]$。区间跨零，不能认为 adaptive 更好或更差。由于协议未预设得分非劣效界，该结果只能写为“未发现显著差异”。adaptive 平均使用 83.7 个 optimizer epoch pass，fixed 为 108，名义下降约 22.5\%。该数字只累计 18 个适配 block，不包括监测快照、动作价值模拟、bootstrap、环境交互和时间开销，不等同于 wall-clock 或总计算量下降。
+
+\begin{figure}[!htbp]
+  \centering
+  \includegraphics[width=0.92\textwidth]{flappy_confirm_summary.png}
+  \caption{游戏版本动作价值影响与固定/证据调度配对得分}
+  \label{fig:flappy-summary}
+\end{figure}
+
+\subsection{滞回证据路由的独立确认}
+
+早期 epoch 调度只改变全局优化强度，不能验证“策略应更新什么”。为进一步检验策略级更新机制，本文将证据作用位置改为策略路由，并预注册独立 10 种子确认实验。确认种子为 20280801--20280810 和 20280901--20280910，不复用任何开发种子。每个环境流包含 12 个 block：前四个为 baseline，中间四个为受控物理变化版本 \texttt{strong\_a}，最后四个回到 baseline。每个 block 训练 2048 步，PPO 每 block 优化 6 epochs。
+
+比较四类策略：始终使用原环境的 \method{base\_only}；单一共享 PPO 持续更新的 \method{fixed}；使用已知阶段在冻结 base policy 与 task policy 间切换的 \method{oracle}；以及只依据上一 block 决策证据切换的 \method{hysteresis}。路由状态机采用式~\eqref{eq:hysteresis-route}，滞回阈值冻结为进入阈值 $0.025$、退出阈值 $0.015$ 和最少保持 2 个 block。task policy 只在当前真实阶段为 \texttt{strong\_a} 时更新。该证据使用受控阶段对应的教师规则，且 task 更新许可使用已知阶段标签，因此本实验验证策略路由机制，不等同于未知变化类型的完整在线检测器。
+
+表~\ref{tab:flappy-routing-confirm} 汇总 10 个独立种子的确认结果。
+
+\begin{table}[!htbp]
+  \centering
+  \caption{滞回证据路由的 10 种子独立确认}
+  \label{tab:flappy-routing-confirm}
+  \small
+  \begin{tabular}{@{}lrrr@{}}
+    \toprule
+    方法 & \texttt{strong\_a} 平均得分 & 95\% 区间 & baseline 保留率 \\
+    \midrule
+    base only & 0.324 & [0.288, 0.360] & 1.000 \\
+    fixed shared & 0.304 & [0.256, 0.352] & 0.9996 \\
+    isolated oracle & 1.212 & [0.956, 1.468] & 1.000 \\
+    isolated hysteresis & 0.958 & [0.622, 1.294] & 1.000 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+滞回路由相对 base only 的平均提升为 $0.634$，配对 95\% 区间为 $[0.314,0.954]$；相对 fixed shared 的平均提升为 $0.654$，区间为 $[0.312,0.996]$。hysteresis 相对 oracle 的平均差为 $-0.254$，区间为 $[-0.573,0.065]$，说明一个 block 的检测延迟和较少 task 更新仍带来一定代价，但确认数据不支持其显著低于 oracle。逐种子方向上，hysteresis 在 10/10 个种子上优于 base only，并在 10/10 个种子上不低于 fixed。
+
+路由状态在全部 10 个种子上均恰好在 block 5 和 block 9 切换一次再切回，即进入与退出延迟均为一个 block。变化前 task route 为 0，路由抖动为 0。固定单一策略在环境往返时需要重新适应当前环境，因而最终 \texttt{strong\_a} 得分被显著挤出；隔离路由则同时保留两套策略。该确认结果表明，证据不一定要决定局部样本权重，也可以用于决定何时切换到独立策略版本、何时停止更新以及何时恢复原策略。
+
+\begin{figure}[!htbp]
+  \centering
+  \includegraphics[width=0.92\textwidth]{flappy_hysteresis_confirm_v1.png}
+  \caption{滞回证据路由独立确认的任务得分与 baseline 保留率}
+  \label{fig:flappy-routing-confirm}
+\end{figure}
+

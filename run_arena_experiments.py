@@ -37,6 +37,12 @@ METHODS = [
     "drift",
     "decision",
     "decision_critic_reset",
+    "decision_local_weight",
+    "random_local_weight",
+    "decision_local_state",
+    "random_local_state",
+    "decision_state_trust",
+    "random_state_trust",
     "decision_hold",
     "decision_hold_bounded",
     "budgeted",
@@ -139,6 +145,33 @@ def summarize_run(
         "critic_reset_events": sum(
             int(row.get("critic_reset_events", 0) or 0) for row in rows
         ),
+        "mean_unchanged_policy_kl": float(
+            np.mean(
+                [
+                    float(row.get("mean_unchanged_policy_kl", 0.0) or 0.0)
+                    for row in rows
+                ]
+            )
+        ),
+        "local_target_updates": sum(
+            int(float(row.get("local_target_states", 0) or 0) > 0)
+            for row in rows
+        ),
+        "mean_trust_confidence": float(
+            np.mean(
+                [float(row.get("trust_mean_confidence", 0.0) or 0.0) for row in rows]
+            )
+        ),
+        "mean_trust_budget": float(
+            np.mean(
+                [float(row.get("trust_mean_budget", 0.0) or 0.0) for row in rows]
+            )
+        ),
+        "max_trust_violation": float(
+            np.max(
+                [float(row.get("trust_max_violation", 0.0) or 0.0) for row in rows]
+            )
+        ),
         "mean_critic_head_grad_norm": float(
             np.mean(
                 [
@@ -188,6 +221,11 @@ def aggregate_summary(rows: list[dict[str, object]]) -> list[dict[str, object]]:
         "mean_epochs_post_change",
         "detections",
         "critic_reset_events",
+        "mean_unchanged_policy_kl",
+        "local_target_updates",
+        "mean_trust_confidence",
+        "mean_trust_budget",
+        "max_trust_violation",
         "mean_critic_head_grad_norm",
         "mean_critic_head_weight_norm",
         "total_wall_clock_seconds",
@@ -240,6 +278,17 @@ def build_online_config(
         bootstrap_samples=args.bootstrap_samples,
         bootstrap_block_length=args.bootstrap_block_length,
         critic_reset_fraction=float(getattr(args, "critic_reset_fraction", 0.5)),
+        local_weight_beta=float(getattr(args, "local_weight_beta", 2.0)),
+        local_anchor_coef=float(getattr(args, "local_anchor_coef", 1.0)),
+        trust_base_kl=float(getattr(args, "trust_base_kl", 0.01)),
+        trust_uncertain_span=float(
+            getattr(args, "trust_uncertain_span", 0.04)
+        ),
+        trust_high_span=float(getattr(args, "trust_high_span", 0.09)),
+        trust_penalty_coef=float(
+            getattr(args, "trust_penalty_coef", 0.5)
+        ),
+        trust_dual_lr=float(getattr(args, "trust_dual_lr", 0.05)),
         periodic_interval=args.periodic_interval,
         cusum_threshold=args.cusum_threshold,
         cusum_allowance=args.cusum_allowance,
@@ -461,6 +510,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--bootstrap-samples", type=int, default=60)
     parser.add_argument("--bootstrap-block-length", type=int, default=10)
     parser.add_argument("--critic-reset-fraction", type=float, default=0.5)
+    parser.add_argument("--local-weight-beta", type=float, default=2.0)
+    parser.add_argument("--local-anchor-coef", type=float, default=1.0)
+    parser.add_argument("--trust-base-kl", type=float, default=0.010)
+    parser.add_argument("--trust-uncertain-span", type=float, default=0.040)
+    parser.add_argument("--trust-high-span", type=float, default=0.090)
+    parser.add_argument("--trust-penalty-coef", type=float, default=0.5)
+    parser.add_argument("--trust-dual-lr", type=float, default=0.05)
     parser.add_argument("--periodic-interval", type=int, default=1_024)
     parser.add_argument("--cusum-threshold", type=float, default=1.0)
     parser.add_argument("--cusum-allowance", type=float, default=0.1)

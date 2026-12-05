@@ -1,6 +1,6 @@
 % !TEX root = ../main.tex
 
-\chapter{真实推荐数据与开源游戏中的应用}\label{chap:application}
+\chapter{真实推荐数据中的应用}\label{chap:application}
 
 \section{真实数据应用的目标与边界}
 
@@ -264,59 +264,10 @@ block 2 自然窗口为 10 个低、20 个不确定、0 个高，平均未决质
 
 因此，本文使用安慰剂对半拆分检验样本噪声，使用早期、晚期重复检验方向稳定性，并把 \texttt{tag\_3}$\rightarrow$\texttt{tag\_9} 解释为动作排序结构变化。第三方 KuaiRand 半合成实验也需限定：真实曝光量、用户历史和反馈结构来自数据，但变化标签和部分反馈由研究者注入，因此检验的是现实支持度下的敏感性，不是真实平台自然变化。
 
-\section{开源游戏版本变化的补充准实验}
-
-为进一步检验方法在真实游戏实现中的外部合理性，本文构造独立确认的开源游戏准实验。环境为 MIT 许可的 \texttt{flappy-bird-gymnasium==0.4.0}\cite{flappy2024}，使用 12 维结构化状态和“不扇翅/扇翅”两个离散动作，并用 Stable-Baselines3 的 PPO 实现训练\cite{stablebaselines3}。该实验不替代有限状态机制验证，而是补充真实引擎中的版本变化。
-
-固定依赖为
-\begin{align*}
-&\texttt{flappy-bird-gymnasium}=0.4.0,\qquad
-\texttt{gymnasium}=0.29.1,\\
-&\texttt{pygame}=2.5.2,\qquad
-\texttt{stable-baselines3}=2.7.0.
-\end{align*}
-版本分为 baseline、cosmetic、gap92、physics 和 severe。baseline 管缝 100；cosmetic 只改变颜色；gap92 管缝为 92；physics 管缝 90、重力乘以 1.10、扇翅效果乘以 0.95；severe 管缝 70、重力乘以 1.25、扇翅效果乘以 0.80。severe 只作检测压力测试。
-
-开发种子为 20273311--20273313，独立确认种子为 20273401--20273410。每个确认种子先训练 200,000 步 PPO，并在 30 个评价回合检查能力门槛。确认平均通过管道数 1.710，最小值 1.533；至少通过一个管道的平均回合比例 97.7\%，最低种子 90.0\%，全部满足 mean score $\ge1$、$P(\text{score}\ge1)\ge0.60$。
-
-对实际快照 $s$，分别对“不扇翅”和“扇翅”模拟 12 步，后续控制由固定启发式策略完成，得到短程动作价值代理 $\widehat Q_h(s,a)$。在同一 baseline 快照集合上比较当前版本与 baseline 的 $\argmax_a\widehat Q_h(s,a)$。该量不是无限期 $Q^*$，但比独立训练策略之间的动作差异更接近本文的决策影响定义。
-
-\begin{table}[!htbp]
-  \centering
-  \caption{游戏版本的动作价值影响与基线得分}
-  \label{tab:flappy-versions}
-  \begin{tabular}{@{}lrrr@{}}
-    \toprule
-    游戏版本 & 平均动作价值影响 & 95\% 区间 & baseline 平均得分 \\
-    \midrule
-    baseline & 0.0000 & [0.0000, 0.0000] & 1.770 \\
-    cosmetic & 0.0000 & [0.0000, 0.0000] & 1.770 \\
-    gap92 & 0.0370 & [0.0273, 0.0467] & 1.557 \\
-    physics & 0.0411 & [0.0350, 0.0472] & 0.517 \\
-    severe & 0.0793 & [0.0632, 0.0954] & 0.000 \\
-    \bottomrule
-  \end{tabular}
-\end{table}
-
-纯外观版本没有动作价值变化；局部、物理和严重规则变化的影响依次升高，同时 baseline 策略得分下降。该结果支持“游戏更新需要看是否改变动作排序，而不只是看外观或代码差异”。
-
-检测器每个 PPO block 记录最多 128 个游戏快照，对快照执行 2000 次 bootstrap，低阈值 0.01、高阈值 0.04、CUSUM 允许量 0.005、阈值 0.02。参数在开发阶段冻结。确认阶段变化前告警 0/10；weak gap92 高影响告警检出 4/10，physics 10/10，physics 平均首次告警在规则变化后 0.8 个 block。弱局部变化容易落在不确定区。
-
-联合更新调度从同一 baseline checkpoint 执行版本序列。fixed 每 block 固定 6 epochs、学习率 $3\times10^{-4}$、熵系数 0.01、clip range 0.20。adaptive 在低阶段使用 3 epochs；高阶段使用 9 epochs，并把学习率提高到 $4\times10^{-4}$、熵系数提高到 0.015、clip range 提高到 0.22。最终平均得分为
-\[
-\mathrm{fixed}=1.2167,\qquad\mathrm{adaptive}=1.1833,
-\]
-配对差 $-0.0333$，95\% 区间 $[-0.4587,0.3920]$。区间跨零，不能认为 adaptive 更好或更差。由于协议未预设得分非劣效界，该结果只能写为“未发现显著差异”。adaptive 平均使用 83.7 个 optimizer epoch pass，fixed 为 108，名义下降约 22.5\%。该数字只累计 18 个适配 block，不包括监测快照、动作价值模拟、bootstrap、环境交互和时间开销，不等同于 wall-clock 或总计算量下降。
-
-\begin{figure}[!htbp]
-  \centering
-  \includegraphics[width=0.92\textwidth]{flappy_confirm_summary.png}
-  \caption{游戏版本动作价值影响与固定/证据调度配对得分}
-  \label{fig:flappy-summary}
-\end{figure}
-
 \section{本章小结}
 
-真实数据与游戏实验得到四项有限正向结论：第三方真实曝光结构上的 CUSUM 可高召回局部与全局变化并定位上下文；官方 KuaiRand-Pure 的随机曝光稳定改变共同页面内的动作排序；游戏纯外观版本无动作价值影响，物理规则变化可被稳定检出；证据驱动联合调度减少约 22.5\% 的 PPO optimizer epoch pass，且未发现显著得分差异。
+真实推荐数据应用形成两类有限正向结论。第一，第三方处理版 KuaiRand 提供了真实曝光结构下的独立验证：在 block 2 上，CUSUM 对高曝光局部、低曝光局部和全局已知变化达到 100\% 召回，变化前告警为零，并能够输出受影响上下文的定位信息。第二，官方 KuaiRand-Pure 的随机曝光构成真实已知干预：在共同 \texttt{tab=1} 支持内，三个用户上下文的 Top-1 长播 tag 从 \texttt{tag\_3} 转向 \texttt{tag\_9}，全期、早期和晚期均呈高影响，200 次安慰剂拆分未出现高影响误报。
 
-同时必须保留边界：官方 Pure 日级时间 CUSUM 未检出干预；Open Bandit Top-$K$ 与分层监测未通过已知变化确认；弱局部游戏变化仅 40\% 检出；真实随机曝光只支持条件动作结构变化，不支持业务收益或完整策略价值；游戏短程动作价值代理不等同于无限期最优动作价值。
+这些结果支持“真实曝光结构下可监测、可定位，并可识别随机曝光干预带来的动作排序变化”，不支持“真实平台在线 PPO 收益提升”或“\texttt{tag\_9} 的业务价值更高”。第三方 KuaiRand 的已知变化由研究者注入，属于半合成实验；官方 Pure 的标准日志缺少完整倾向得分，因此不能完成任意目标策略的离线价值估计。
+
+同时必须保留边界：第三方 KuaiRand 的自然窗口零告警、渐变变化零召回；官方 Pure 的日级时间 CUSUM 未检出 04-22 干预；Open Bandit Top-$K$ 与分层监测未通过已知变化确认。这些结果表明，高曝光、清晰且持续的动作排序变化可以识别，而低反馈率、近似并列、日级支持不足或变化持续混合时，统计不可识别性仍然是主要限制。

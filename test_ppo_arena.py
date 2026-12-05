@@ -13,14 +13,62 @@ from train_ppo_arena import (
     ArenaActorCritic,
     ArenaPPOConfig,
     ArenaPPOTrainer,
+    RolloutBatch,
     compute_gae,
+    decision_local_state_weights,
+    evidence_state_kl_budgets,
     exact_policy_value,
+    policy_action_probabilities,
+    ppo_update,
     save_checkpoint,
     soft_reset_critic_head,
 )
 
 
 class ArenaPPOTest(unittest.TestCase):
+    def test_decision_local_state_weights_are_normalized_by_target_impact(self) -> None:
+        weights = decision_local_state_weights(
+            np.array([0.5, 0.2, 0.2, 0.1]),
+            np.array([False, True, True, False]),
+            beta=2.0,
+        )
+        np.testing.assert_allclose(weights, [1.0, 3.0, 3.0, 1.0])
+        np.testing.assert_allclose(
+            decision_local_state_weights(
+                np.ones(4),
+                np.zeros(4, dtype=bool),
+                beta=2.0,
+            ),
+            np.ones(4),
+        )
+
+    def test_evidence_state_kl_budgets_follow_confidence_and_level(self) -> None:
+        confidence = np.array([0.0, 0.5, 1.0])
+        low = evidence_state_kl_budgets(
+            confidence,
+            "low",
+            base_kl=0.01,
+            uncertain_span=0.04,
+            high_span=0.09,
+        )
+        uncertain = evidence_state_kl_budgets(
+            confidence,
+            "uncertain",
+            base_kl=0.01,
+            uncertain_span=0.04,
+            high_span=0.09,
+        )
+        high = evidence_state_kl_budgets(
+            confidence,
+            "high",
+            base_kl=0.01,
+            uncertain_span=0.04,
+            high_span=0.09,
+        )
+        np.testing.assert_allclose(low, [0.01, 0.01, 0.01])
+        np.testing.assert_allclose(uncertain, [0.01, 0.03, 0.05])
+        np.testing.assert_allclose(high, [0.01, 0.055, 0.10])
+
     def test_gae_resets_incomplete_path_at_episode_boundary(self) -> None:
         advantages, returns = compute_gae(
             rewards=np.array([1.0, 1.0], dtype=np.float32),
@@ -246,6 +294,185 @@ class ArenaPPOTest(unittest.TestCase):
         self.assertFalse(trainer._critic_reset_due(detection_ran=True))
         trainer.last_detection = SimpleNamespace(evidence_level="high")
         self.assertTrue(trainer._critic_reset_due(detection_ran=True))
+
+    def test_local_adaptation_uses_flips_and_anchors_unaffected_states(self) -> None:
+        config = ArenaPPOConfig(
+            timesteps=16,
+            rollout_steps=8,
+            update_epochs=1,
+            base_update_epochs=1,
+            strong_update_epochs=2,
+            minibatch_size=8,
+            hidden_size=8,
+            seed=97,
+            monitor_window=8,
+            monitor_interval=8,
+            monitor_min_visits=1,
+            bootstrap_samples=5,
+            bootstrap_block_length=2,
+        )
+        trainer = ArenaPPOTrainer(
+            config,
+            scenario="local_flip",
+            schedule_mode="decision_local_weight",
+        )
+        trainer.last_detection = SimpleNamespace(
+            evidence_level="high",
+            confirmed_flip_mask=np.array(
+                [False, True, True, False, False, False, False, False]
+            ),
+            unresolved_mask=np.array(
+                [False, False, False, True, False, False, False, False]
+            ),
+            tie_mask=np.array(
+                [False, False, False, False, True, False, False, False]
+            ),
+            state_occupancy=np.array(
+                [0.2, 0.2, 0.2, 0.1, 0.1, 0.1, 0.05, 0.05]
+            ),
+        )
+
+        plan = trainer._local_adaptation_plan(detection_ran=True)
+
+        self.assertIsNotNone(plan)
+        weights, reference, anchor_mask, target_count = plan
+        self.assertEqual(target_count, 2)
+        self.assertTrue(np.all(weights[[1, 2]] > 1.0))
+        self.assertEqual(reference.shape, (8, 2))
+        self.assertEqual(anchor_mask[1], 0.0)
+        self.assertEqual(anchor_mask[2], 0.0)
+        self.assertEqual(anchor_mask[3], 0.0)
+        self.assertEqual(anchor_mask[4], 0.0)
+        self.assertEqual(anchor_mask[0], 1.0)
+
+    def test_state_local_adaptation_triggers_on_moderate_local_impact(self) -> None:
+        config = ArenaPPOConfig(
+            timesteps=16,
+            rollout_steps=8,
+            update_epochs=1,
+            base_update_epochs=1,
+            strong_update_epochs=2,
+            minibatch_size=8,
+            hidden_size=8,
+            seed=109,
+            monitor_window=8,
+            monitor_interval=8,
+            monitor_min_visits=1,
+            bootstrap_samples=5,
+            bootstrap_block_length=2,
+        )
+        trainer = ArenaPPOTrainer(
+            config,
+            scenario="local_flip",
+            schedule_mode="decision_local_state",
+        )
+        trainer.last_detection = SimpleNamespace(
+            evidence_level="uncertain",
+            confirmed_flip_mask=np.array(
+                [False, True, True, False, False, False, False, False]
+            ),
+            unresolved_mask=np.zeros(8, dtype=bool),
+            tie_mask=np.zeros(8, dtype=bool),
+            state_occupancy=np.array(
+                [0.2, 0.2, 0.2, 0.1, 0.1, 0.1, 0.05, 0.05]
+            ),
+            impact=0.25,
+            unresolved_mass=0.0,
+        )
+
+        plan = trainer._local_adaptation_plan(detection_ran=True)
+        self.assertIsNotNone(plan)
+        self.assertEqual(plan[3], 2)
+
+        trainer.last_detection.impact = 0.10
+        self.assertIsNone(trainer._local_adaptation_plan(detection_ran=True))
+
+    def test_weighted_ppo_with_anchor_reports_finite_metrics(self) -> None:
+        torch.manual_seed(101)
+        model = ArenaActorCritic(state_count=8, action_count=2, hidden_size=8)
+        optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+        reference = policy_action_probabilities(
+            model,
+            state_count=8,
+            device=torch.device("cpu"),
+        )
+        observations = np.eye(8, dtype=np.float32)[[0, 1, 2, 3]]
+        batch = RolloutBatch(
+            observations=observations,
+            actions=np.array([0, 1, 0, 1], dtype=np.int64),
+            rewards=np.ones(4, dtype=np.float32),
+            dones=np.zeros(4, dtype=np.float32),
+            log_probabilities=np.log(np.full(4, 0.5, dtype=np.float32)),
+            values=np.zeros(4, dtype=np.float32),
+            advantages=np.array([1.0, -1.0, 0.5, -0.5], dtype=np.float32),
+            returns=np.ones(4, dtype=np.float32),
+        )
+
+        metrics = ppo_update(
+            model,
+            optimizer,
+            batch,
+            epochs=1,
+            minibatch_size=4,
+            clip_range=0.2,
+            value_coef=0.5,
+            entropy_coef=0.0,
+            max_grad_norm=0.5,
+            device=torch.device("cpu"),
+            rng=np.random.default_rng(103),
+            policy_state_weights=np.array([1.0, 3.0, 3.0, 1.0, 1.0, 1.0, 1.0, 1.0]),
+            anchor_reference_probabilities=reference,
+            anchor_state_mask=np.array([1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0]),
+            anchor_coef=1.0,
+        )
+
+        self.assertTrue(np.isfinite(metrics["policy_loss"]))
+        self.assertTrue(np.isfinite(metrics["anchor_kl"]))
+        self.assertGreaterEqual(metrics["anchor_kl"], 0.0)
+        self.assertGreater(metrics["local_weight_mean"], 1.0)
+
+    def test_state_trust_ppo_reports_constraint_metrics(self) -> None:
+        torch.manual_seed(127)
+        model = ArenaActorCritic(state_count=4, action_count=2, hidden_size=8)
+        optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+        reference = policy_action_probabilities(
+            model,
+            state_count=4,
+            device=torch.device("cpu"),
+        )
+        batch = RolloutBatch(
+            observations=np.eye(4, dtype=np.float32),
+            actions=np.array([0, 1, 0, 1], dtype=np.int64),
+            rewards=np.ones(4, dtype=np.float32),
+            dones=np.zeros(4, dtype=np.float32),
+            log_probabilities=np.log(np.full(4, 0.5, dtype=np.float32)),
+            values=np.zeros(4, dtype=np.float32),
+            advantages=np.array([1.0, 0.5, -0.5, -1.0], dtype=np.float32),
+            returns=np.ones(4, dtype=np.float32),
+        )
+
+        metrics = ppo_update(
+            model,
+            optimizer,
+            batch,
+            epochs=1,
+            minibatch_size=4,
+            clip_range=0.2,
+            value_coef=0.5,
+            entropy_coef=0.0,
+            max_grad_norm=0.5,
+            device=torch.device("cpu"),
+            rng=np.random.default_rng(131),
+            policy_state_weights=np.array([1.5, 1.5, 1.0, 1.0]),
+            trust_reference_probabilities=reference,
+            trust_state_kl_budgets=np.array([0.05, 0.05, 0.01, 0.01]),
+            trust_penalty_coef=0.5,
+            trust_dual_lr=0.05,
+        )
+
+        self.assertTrue(np.isfinite(metrics["trust_mean_state_kl"]))
+        self.assertTrue(np.isfinite(metrics["trust_max_violation"]))
+        self.assertGreaterEqual(metrics["trust_mean_lambda"], 0.0)
 
 
 if __name__ == "__main__":

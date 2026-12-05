@@ -14,6 +14,7 @@ Main pipeline:
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Iterable, Optional, Sequence
 from time import perf_counter
@@ -114,6 +115,8 @@ class DetectionResult:
     recent_coverage: float
     valid_bootstrap_samples: int
     bootstrap_impacts: np.ndarray
+    state_flip_probabilities: np.ndarray
+    state_flip_ci_lower: np.ndarray
     config: DetectorConfig
     point_time_seconds: float = 0.0
     bootstrap_time_seconds: float = 0.0
@@ -266,7 +269,7 @@ def _batched_bootstrap_impacts(
     reference: np.ndarray,
     recent: np.ndarray,
     config: DetectorConfig,
-) -> np.ndarray:
+) -> tuple[np.ndarray, np.ndarray]:
     """Evaluate many empirical Bellman models in one vectorized pass."""
     batch_count, sample_count, _ = reference.shape
     batch_index = np.arange(batch_count, dtype=np.int64)[:, None]
@@ -381,7 +384,34 @@ def _batched_bootstrap_impacts(
         occupancy_counts.sum(axis=1, keepdims=True),
         1.0,
     )
-    return np.einsum("bs,bs->b", occupancy, confirmed_flip.astype(np.float64))
+    impacts = np.einsum(
+        "bs,bs->b",
+        occupancy,
+        confirmed_flip.astype(np.float64),
+    )
+    return impacts, confirmed_flip.astype(np.float64)
+
+
+def wilson_lower_bound(
+    successes: int,
+    trials: int,
+    *,
+    z: float = 1.6448536269514722,
+) -> float:
+    """Return a one-sided Wilson lower confidence bound for a binomial rate."""
+    if trials <= 0:
+        raise ValueError("trials must be positive")
+    if successes < 0 or successes > trials:
+        raise ValueError("successes must be in [0, trials]")
+    proportion = successes / trials
+    z_squared = z * z
+    denominator = 1.0 + z_squared / trials
+    centre = proportion + z_squared / (2.0 * trials)
+    margin = z * math.sqrt(
+        proportion * (1.0 - proportion) / trials
+        + z_squared / (4.0 * trials * trials)
+    )
+    return max(0.0, (centre - margin) / denominator)
 
 
 class DecisionChangeDetector:
@@ -407,15 +437,34 @@ class DecisionChangeDetector:
         point_time = perf_counter() - point_started
 
         bootstrap_impacts = np.empty(0, dtype=np.float64)
+        bootstrap_flip_samples = np.empty(
+            (0, self.config.n_states),
+            dtype=np.float64,
+        )
         bootstrap_time = 0.0
         if run_bootstrap:
             bootstrap_started = perf_counter()
-            bootstrap_impacts = self._bootstrap(
+            bootstrap_impacts, bootstrap_flip_samples = self._bootstrap(
                 ref_data,
                 recent_data,
                 point.impact,
             )
             bootstrap_time = perf_counter() - bootstrap_started
+        if bootstrap_flip_samples.shape[0] > 0:
+            state_flip_probabilities = bootstrap_flip_samples.mean(axis=0)
+            state_flip_ci_lower = np.asarray(
+                [
+                    wilson_lower_bound(
+                        int(round(probability * bootstrap_flip_samples.shape[0])),
+                        bootstrap_flip_samples.shape[0],
+                    )
+                    for probability in state_flip_probabilities
+                ],
+                dtype=np.float64,
+            )
+        else:
+            state_flip_probabilities = point.confirmed_flip_mask.astype(np.float64)
+            state_flip_ci_lower = state_flip_probabilities.copy()
         lower, upper = self._confidence_bounds(
             point.impact,
             bootstrap_impacts,
@@ -445,6 +494,8 @@ class DecisionChangeDetector:
             recent_coverage=point.recent_coverage,
             valid_bootstrap_samples=int(bootstrap_impacts.size),
             bootstrap_impacts=bootstrap_impacts,
+            state_flip_probabilities=state_flip_probabilities,
+            state_flip_ci_lower=state_flip_ci_lower,
             config=self.config,
             point_time_seconds=point_time,
             bootstrap_time_seconds=bootstrap_time,
@@ -483,6 +534,8 @@ class DecisionChangeDetector:
             recent_coverage=float(np.mean(recent_estimate.state_ready)),
             valid_bootstrap_samples=0,
             bootstrap_impacts=np.empty(0, dtype=np.float64),
+            state_flip_probabilities=confirmed_flip.astype(np.float64),
+            state_flip_ci_lower=confirmed_flip.astype(np.float64),
             config=self.config,
         )
 
@@ -491,7 +544,7 @@ class DecisionChangeDetector:
         reference: np.ndarray,
         recent: np.ndarray,
         point_impact: float,
-    ) -> np.ndarray:
+    ) -> tuple[np.ndarray, np.ndarray]:
         rng = np.random.default_rng(self.config.random_seed)
         reference_indices = np.stack(
             [
@@ -514,7 +567,13 @@ class DecisionChangeDetector:
             ]
         )
         if reference_indices.size == 0:
-            return np.asarray([point_impact], dtype=np.float64)
+            return (
+                np.asarray([point_impact], dtype=np.float64),
+                self._detect_from_arrays(reference, recent).confirmed_flip_mask[
+                    None,
+                    :
+                ].astype(np.float64),
+            )
         return _batched_bootstrap_impacts(
             reference[reference_indices],
             recent[recent_indices],

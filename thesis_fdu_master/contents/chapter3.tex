@@ -1,6 +1,6 @@
 % !TEX root = ../main.tex
 
-\chapter{决策相关变化检验与更新调度方法}\label{chap:method}
+\chapter{决策相关变化检验与证据映射方法}\label{chap:method}
 
 \section{时变马尔可夫决策过程}
 
@@ -181,19 +181,107 @@ K_t=
 
 式~\eqref{eq:epoch-schedule} 是操作性离散化，不是从控制模型推导出的最优律。选择 3、6、9 的依据是：3 个 epoch 足以维持基础学习但恢复较慢；9 个 epoch 提供更强优化但可能过度更新；6 是标准基线。固定强度 oracle 和决策 oracle 实验表明，额外 epoch 不保证更高最终价值，因此不能把更强更新等同于更好适应。
 
-\section{Critic 可塑性恢复的独立扩展}
+\section{证据驱动的策略版本路由}
 
-可塑性研究提示，增加同一批 rollout 的 epoch 只增加梯度步数，不能直接解决 critic 对后期价值目标响应不足\cite{dohare2024,lyle2022,nikishin2022,ma2024}。为此，本文另设一个独立开发实验：只在高证据由非高等级进入高等级时，对 critic 输出头 $\phi$ 做部分重新初始化：
-\begin{equation}\label{eq:critic-reset}
-\phi\leftarrow(1-\alpha)\phi+\alpha\phi_0,\qquad \alpha=0.5,
+当系统可能在多个环境版本之间往返时，仅改变共享策略的 epoch 仍会持续覆盖旧行为。本文进一步引入隔离策略版本：\method{base} 版本冻结为原环境策略，\method{task} 版本是独立可更新的任务策略副本。路由只决定当前 block 使用哪个版本，不在两个版本之间平均参数，因此恢复原环境时无需重新学习旧能力。策略复用与专用策略创建的必要性已有研究讨论\cite{alegre2021}，本文关注的是如何用决策证据和滞回规则约束路由。
+
+记第 $b$ 个 block 开始前的活动路由为 $r_b\in\{\method{base},\method{task}\}$，上一 block 的决策影响估计为 $E_{b-1}$，task 路由已连续保持的 block 数为 $d_{b-1}$。冻结进入阈值 $\eta_{\mathrm{in}}$、退出阈值 $\eta_{\mathrm{out}}$ 和最短保持时间 $m$，并要求 $\eta_{\mathrm{out}}\leq\eta_{\mathrm{in}}$。路由状态机定义为
+\begin{equation}\label{eq:hysteresis-route}
+r_b=
+\begin{cases}
+\method{task},&
+r_{b-1}=\method{base},\ E_{b-1}\geq\eta_{\mathrm{in}},\\
+\method{base},&
+r_{b-1}=\method{task},\ E_{b-1}<\eta_{\mathrm{out}},\
+d_{b-1}\geq m,\\
+r_{b-1},&
+\text{其他},
+\end{cases}
 \end{equation}
-其中 $\phi_0$ 来自私有随机数生成器的正交初始化。随后只清空 $\phi$ 对应的 Adam 一阶、二阶矩；actor 输出头和共享 backbone 保持不变。持续高证据只维持 9 个 epoch，不重复 reset；只有证据离开高等级后再次进入高等级才触发新事件。
+其中 $r_0=\method{base}$。持续保持时间更新为
+\[
+d_b=
+\begin{cases}
+d_{b-1}+1,&r_b=\method{task},\\
+0,&r_b=\method{base}.
+\end{cases}
+\]
+进入阈值高于退出阈值形成滞回带：证据在阈值附近波动时不会立即反向切换，最短保持时间进一步限制频繁路由。该规则不把一次点估计越过阈值直接解释为“应当重训”，而是要求系统在证据方向、已保持时间和可恢复策略版本之间作联合决策。
 
-私有随机数生成器是实验控制要求。若重置推进全局 PyTorch RNG，后续动作采样序列会相对 epoch-only 对照组额外改变，使 reset 机制和轨迹随机性混杂。式~\eqref{eq:critic-reset} 只检验最小 critic 头重置；完整网络 reset、蒸馏、样本回放和学习率调整不在当前主方法内。
+第~\ref{chap:simulation} 章的开源游戏确认实验把 $E_b$ 具体化为基于实际游戏快照计算的 12 步动作价值代理影响。该实验冻结 base policy，只允许 task policy 在受控变化阶段更新，并在 baseline--变化环境--baseline 流中评价进入与退出。由于证据计算使用受控当前版本教师规则，且 task 更新许可使用已知阶段标签，该实验是策略路由机制的受控验证，不是未知变化类型下的完整在线部署。完整伪代码见算法~\ref{algo:routing}。
+
+\section{状态级信赖域更新的扩展}
+
+全局 epoch 只决定优化步数，无法区分哪些状态需要改变。状态级信赖域约束已有
+相关研究\cite{zhao2023statewise}。为给出更细粒度的候选机制，本文扩展区块
+自助法，将状态 $s$ 在 $B$ 次重抽样中的动作翻转频率记为
+$\widehat p_{t,s}$，并构造单侧 Wilson 置信下界 $c_{t,s}$。由全局证据级别和
+状态置信度共同确定状态级 KL 预算：
+\begin{equation}\label{eq:state-trust-budget}
+\delta_{t,s}=\delta_0+\xi_t c_{t,s},
+\end{equation}
+其中 $\xi_t$ 在低、不确定、高证据下分别取 $0$、$\xi_U$ 和 $\xi_H$。
+
+在固定 6 epoch 的候选更新中，actor 使用置信度权重，并以 primal-dual 罚函数
+逼近状态级约束
+\[
+D_{\mathrm{KL}}\left(\pi_{\theta_0}(\cdot\mid s)
+\|\pi_\theta(\cdot\mid s)\right)\leq\delta_{t,s}.
+\]
+critic 继续从全部状态学习，不执行参数重置。式~\eqref{eq:state-trust-budget}
+描述的是本文探索的比全局 epoch 更细粒度的更新方式；由于独立开发实验未达到
+预注册增益门槛，它不作为最终主方法，结果和停止原因压缩列于附录。
 
 \section{算法流程}
 
-完整监测与调度流程如下。
+本文方法由共同的证据引擎和两个动作层组成。证据引擎从在线轨迹估计策略相关动作翻转、量化不确定性并输出三级证据；动作层根据应用条件选择 PPO 优化预算，或在多版本往返系统中选择策略版本路由。统一结构如图~\ref{fig:framework} 所示。
+
+\begin{figure}[!htbp]
+  \centering
+  \resizebox{0.98\textwidth}{!}{%
+  \begin{tikzpicture}[
+    >=Latex,
+    box/.style={
+      draw,
+      rounded corners,
+      align=center,
+      minimum height=9mm,
+      text width=2.05cm,
+      inner sep=3pt
+    },
+    action/.style={
+      draw,
+      rounded corners,
+      align=center,
+      minimum height=10mm,
+      text width=2.8cm,
+      inner sep=4pt
+    },
+    node distance=7mm and 9mm
+  ]
+    \node[box] (traj) {在线轨迹\\及状态占用};
+    \node[box, right=of traj] (model) {相邻窗口\\经验 $R,P,Q$};
+    \node[box, right=of model] (impact) {动作翻转\\决策影响 $I_t$};
+    \node[box, right=of impact] (ci) {区块 bootstrap\\区间 $[L_t,U_t]$};
+    \node[box, right=of ci] (evidence) {置信下界 CUSUM\\三级证据};
+
+    \node[action, below left=13mm and 8mm of evidence] (budget)
+      {更新强度层\\PPO epoch $K_t\in\{3,6,9\}$};
+    \node[action, below right=13mm and 8mm of evidence] (route)
+      {生命周期层\\base/task 滞回路由};
+
+    \draw[->] (traj) -- (model);
+    \draw[->] (model) -- (impact);
+    \draw[->] (impact) -- (ci);
+    \draw[->] (ci) -- (evidence);
+    \draw[->] (evidence) -- (budget);
+    \draw[->] (evidence) -- (route);
+  \end{tikzpicture}}
+  \caption{决策相关变化检验、不确定性量化和证据动作层}
+  \label{fig:framework}
+\end{figure}
+
+完整监测与决策流程如下。
 \begin{enumerate}
   \item 使用冻结参数预训练 PPO，保存稳定 checkpoint。
   \item 各方法从同一 checkpoint 加载策略，使用相同随机种子和在线交互预算。
@@ -205,8 +293,9 @@ K_t=
   \item 根据区间上下界和未决质量输出三级证据。
   \item 将置信下界输入 CUSUM，达到阈值时告警并定位。
   \item 根据证据级别选择下一轮 PPO 优化 epoch。
-  \item 在独立 critic-reset 实验中，按式~\eqref{eq:critic-reset} 处理高证据上沿事件。
-  \item 继续交互并记录触发、更新成本、最终价值和恢复状态。
+  \item 若启用策略版本路由，则按式~\eqref{eq:hysteresis-route} 更新 base/task 路由与保持时间。
+  \item 在状态级信赖域扩展中，按式~\eqref{eq:state-trust-budget} 构造状态 KL 预算；未通过开发门槛时不进入最终方法。
+  \item 继续交互并记录触发、更新成本、最终价值、路由切换和恢复状态。
 \end{enumerate}
 
 \section{计算复杂度与工程权衡}
@@ -236,4 +325,4 @@ O(2BS^2AI_V).
 
 \section{统计证据与运行决策的关系}
 
-本文不把“拒绝平稳”直接等同于“重训”。统计证据只决定在三种外层更新预算之间切换。低证据时仍执行基础 epoch；不确定时维持标准更新；高证据时提高优化预算，并在独立开发实验中尝试 critic 可塑性恢复。告警、定位和适应是三个不同输出：告警回答是否存在持续决策影响，定位回答哪些上下文或状态发生翻转，适应则需要在价值、成本和稳定性约束下另行验证。
+本文不把“拒绝平稳”直接等同于“重训”。统计证据可进入两个相互独立的运行决策层：更新强度层决定 3、6、9 个 PPO epoch，策略生命周期层决定是否从冻结 base policy 路由到隔离 task policy。低证据时仍执行基础 epoch；不确定时维持标准更新；高证据时提高优化预算或在版本往返系统中触发受控路由。告警、定位、适应和版本路由是不同输出：告警回答是否存在持续决策影响，定位回答哪些上下文或状态发生翻转，适应与路由则需要在价值、成本和稳定性约束下另行验证。

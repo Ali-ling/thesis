@@ -60,17 +60,36 @@
   \caption{证据驱动的 PPO 更新调度}
   \label{algo:ppo}
   \small
-  \KwIn{当前策略参数 $\theta$，rollout $\mathcal B_t$，证据级别，schedule 参数，可选的 critic-reset 开关}
+  \KwIn{当前策略参数 $\theta$，rollout $\mathcal B_t$，证据级别，schedule 参数，可选的状态信赖域开关}
   \KwOut{更新后的策略参数}
   使用 $\mathcal B_t$ 计算回报、优势和 PPO 损失\;
   \If{证据级别为低}{$K_t\leftarrow3$\;}
   \ElseIf{证据级别为不确定}{$K_t\leftarrow6$\;}
   \Else{$K_t\leftarrow9$\;}
-  \If{启用 critic-reset 且证据由非高进入高}{
-    按式~\eqref{eq:critic-reset} 软重置 critic 输出头，并清空其 Adam 状态\;
+  \If{启用状态级信赖域}{
+    由式~\eqref{eq:state-trust-budget} 构造逐状态 KL 预算，并执行 primal-dual 罚函数更新\;
   }
   使用完整 $\mathcal B_t$ 执行 $K_t$ 个 epoch 的 PPO 优化\;
   \Return 更新后的参数\;
+\end{algorithm}
+
+\begin{algorithm}[!htbp]
+  \caption{滞回证据策略路由}
+  \label{algo:routing}
+  \small
+  \KwIn{当前路由 $r\in\{\method{base},\method{task}\}$，上一 block 证据 $E$，当前保持时间 $d$，进入阈值 $\eta_{\mathrm{in}}$，退出阈值 $\eta_{\mathrm{out}}$，最短保持时间 $m$}
+  \KwOut{下一 block 路由与更新后的保持时间}
+  \If{$r=\method{base}$ 且 $E\geq\eta_{\mathrm{in}}$}{
+    \Return $\method{task},0$\;
+  }
+  \If{$r=\method{task}$ 且 $E<\eta_{\mathrm{out}}$ 且 $d\geq m$}{
+    \Return $\method{base},0$\;
+  }
+  \eIf{$r=\method{task}$}{
+    \Return $r,d+1$\;
+  }{
+    \Return $r,d$\;
+  }
 \end{algorithm}
 
 \chapter{实验参数与复现说明}\label{app:reproduction}
@@ -154,6 +173,31 @@ block 1 的低曝光局部召回为 6/10，但 block 0 降为 0/10，block 2 独
 \section{Open Bandit}
 
 商品级、类别级和 Top-3 半合成实验均未通过已知变化验证。主要原因是低点击率、短时间跨度和相近动作价值，使固定 Top-$K$ 集合本身不稳定。该失败应作为数据粒度边界保留，而不是“Open Bandit 没有价值”的结论。
+
+\section{未进入主方法的探索机制}
+
+为提高策略更新的机制层次，本文还测试了数种候选更新方式。它们用于界定方法边界，
+不作为论文主结论或贡献。
+
+\begin{table}[!htbp]
+  \centering
+  \caption{探索性更新机制及停止原因}
+  \label{tab:exploratory-mechanisms}
+  \small
+  \begin{tabularx}{\textwidth}{@{}p{3.4cm}p{3.1cm}X@{}}
+    \toprule
+    机制 & 开发结果 & 停止原因 \\
+    \midrule
+    critic 输出头 soft reset & global/gradual 最终价值约 $-0.10\%$ 和 $-0.41\%$；95\% 恢复延迟增加约 3789/4250 步 & 破坏变化后价值基线，未通过 2\% 增益门槛 \\
+    全局 high 局部加权 & local-flip 的 5 个种子未触发局部更新 & 聚合 high 阈值与局部定位错位 \\
+    状态级局部加权 & local-flip 相对随机局部 $-0.11\%$，global 仅 $+0.12\%$ & 已执行目标更新，但未超过同预算随机对照 \\
+    状态级 KL 信赖域 & local/global 相对随机约 $+0.32\%$/$+0.64\%$，gradual 相对 fixed 约 $-1.57\%$ & 方向有限，未达 2\%/10\% 门槛 \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+这些机制分别使用独立开发种子，且没有在查看结果后继续调参。完整协议、结果与人
+工审计记录保留在项目材料中。主文只保留与核心结论直接相关的方法和证据。
 
 \chapter{数据、伦理与许可说明}\label{app:data}
 

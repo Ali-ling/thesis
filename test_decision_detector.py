@@ -10,6 +10,7 @@ from decision_detector import (
     DecisionChangeDetector,
     DetectorConfig,
     TransitionRecord,
+    wilson_lower_bound,
 )
 
 
@@ -36,6 +37,11 @@ def repeating_records(
 
 
 class DecisionChangeDetectorTest(unittest.TestCase):
+    def test_wilson_lower_bound_is_conservative(self) -> None:
+        lower = wilson_lower_bound(190, 200)
+        self.assertLess(lower, 0.95)
+        self.assertGreater(lower, 0.90)
+
     def test_detects_local_reward_flip_with_occupancy_weighting(self) -> None:
         config = DetectorConfig(
             n_states=2,
@@ -98,6 +104,16 @@ class DecisionChangeDetectorTest(unittest.TestCase):
         self.assertEqual(result.confirmed_flip_states, [])
         self.assertEqual(result.impact, 0.0)
         self.assertEqual(result.evidence_level, "low")
+        self.assertEqual(result.state_flip_ci_lower.shape, (2,))
+        self.assertTrue(
+            all(
+                0.0 <= value <= probability
+                for value, probability in zip(
+                    result.state_flip_ci_lower,
+                    result.state_flip_probabilities,
+                )
+            )
+        )
 
     def test_undercovered_visited_state_is_not_called_unchanged(self) -> None:
         config = DetectorConfig(

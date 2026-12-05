@@ -1,6 +1,6 @@
 # 跨设备项目交接说明
 
-> 最后同步：2026-12-01
+> 最后同步：2026-12-05
 > 分支：`main`  
 > 远程：`git@github.com:Ali-ling/thesis.git`
 
@@ -700,6 +700,7 @@ git clone git@github.com:Ali-ling/thesis.git
 cd thesis
 python -m pip install -r requirements-ppo.txt
 python -m pip install -r requirements-analysis.txt
+python -m pip install -r requirements-game-quasi.txt
 ```
 
 先阅读：
@@ -833,7 +834,7 @@ go/no-go passed = false
 - `results/critic_reset_dev_v1/analysis/critic_reset_development.png`
 
 论文完整稿已增加方法、结果、摘要、讨论和结论中的对应负结果。参考文献已扩展
-到 50 篇，正文编号 [1]-[50] 均有引用。当前下一步不是继续调 critic reset，
+到 51 篇，正文编号 [1]-[51] 均有引用。当前下一步不是继续调 critic reset，
 而是完成全文口径、图表、引用格式和答辩材料；若导师明确要求继续研究适应机制，
 应在新的独立协议下优先测试近期样本权重/replay 或 Adam 局部时间，不能复用
 本实验的开发种子。
@@ -863,11 +864,424 @@ latexmk -C main.tex
 latexmk -xelatex -interaction=nonstopmode -halt-on-error main.tex
 ```
 
-当前 `main.pdf` 为 A4、85 页；50 篇文献全部由 Biber 处理，最终日志无
+当前 `main.pdf` 为 A4、87 页；51 篇文献全部由 Biber 处理，最终日志无
 overfull box、未定义引用或空参考文献。封面为“硕士学位论文（专业学位）”。
+第 3.10 节已正式给出滞回证据路由状态机，附录 A 增加对应算法 4；中英文摘要
+置于目录之前，正文贡献结构已收束为五项。
+
+论文已完成章节重构：第 3 章统一为“决策相关变化检验与证据映射方法”，第 4 章
+统一承载有限状态数值实验和开源游戏高保真数值实验，第 5 章只保留 KuaiRand、
+KuaiRand-Pure 和 Open Bandit 等真实推荐数据应用。游戏内容通过
+`contents/chapter4_game.tex` 引入，不再与真实数据混章。
+
+交付时以 `thesis_fdu_master/` 下的 LaTeX 源码和 `main.pdf` 为最终版本；
+`论文完整稿_v2.md` 是较早的 Markdown 工作稿，只用于内容追溯。若在另一台
+电脑继续修改，应先以 `thesis_fdu_master/contents/` 为正文事实来源，并重新
+编译核对，不要直接从旧 Markdown 反向覆盖 LaTeX。
 作者已填写为黄宗悍，英文作者为 Huang Zonghan；导师为张淑芹；学号为
 2521010036。
 
 原始模板目录 `fduMath_thesis-main/` 不应修改；后续论文正文修改在
 `thesis_fdu_master/contents/` 中进行。LaTeX PDF、源码、图和 BibTeX 需要同步
 提交；辅助文件由该目录 `.gitignore` 排除。
+
+## 14. 决策定位局部优化开发实验（2026-12-01）
+
+为解决“只调整全局 epoch 过粗”的问题，新增状态级 actor 加权和未翻转状态
+KL 锚定。局部方法与同预算随机局部方法都固定 6 epochs。
+
+### v1
+
+```text
+development seeds = 20276101-20276105
+trigger = aggregate high evidence only
+local_flip local-target updates = 0
+global local-random final gain = +0.53%
+gradual local-random final gain = -0.07%
+all checks passed = false
+```
+
+v1 的失败原因是全局 high 阈值与局部状态定位错位，不是局部加权完全等价。
+
+### v2
+
+```text
+development seeds = 20277101-20277105
+trigger = any confirmed flip, impact >= 0.20,
+          unresolved mass <= 0.20
+local_flip local-target updates = 2.6
+local_flip local-random final gain = -0.11%
+global_flip local-random final gain = +0.12%
+gradual_flip local-random final gain = 0.00%
+all checks passed = false
+```
+
+v2 已真实执行局部更新，但没有超过随机局部对照。两个版本均停止，不进入确认，
+不调整 beta 或 anchor。详细结果：
+
+- `实验协议_决策局部优化_v1.md`
+- `实验协议_决策局部优化_v2.md`
+- `决策局部优化开发报告_v1.md`
+- `决策局部优化开发报告_v2.md`
+- `results/local_adaptation_dev_v1/analysis/gate_evaluation.json`
+- `results/local_adaptation_dev_v2/analysis/gate_evaluation.json`
+
+该负结果应在论文中作为“已经尝试比 epoch 更细粒度的定位更新，但当前低成本
+环境没有性能收益空间”的证据，不能隐藏，也不能把随机局部对照删除后重报。
+
+## 15. 证据驱动的状态级信赖域实验（2026-12-02）
+
+新增 `decision_state_trust` / `random_state_trust`。检测器现在从 bootstrap
+重抽样中保存每个状态的翻转频率，并计算单侧 Wilson 置信下界。actor 使用
+状态置信度权重和逐状态 KL 预算；PPO 使用 primal-dual 罚函数，critic 不 reset。
+
+开发种子：
+
+```text
+20278101-20278105
+```
+
+结果：
+
+```text
+local_flip  state-trust vs random final = +0.32%
+global_flip state-trust vs random final = +0.64%
+gradual_flip state-trust vs fixed final = -1.57%
+all checks passed = false
+```
+
+未达到“至少一个变化场景 +2% 最终价值或恢复时间改善 10%”的冻结门槛，且
+trust violation 控制未通过。停止，不进入确认，不调整 KL 跨度、dual learning
+rate 或罚函数系数。
+
+关键产物：
+
+- `实验协议_证据状态信赖域_v1.md`
+- `证据状态信赖域开发报告_v1.md`
+- `results/state_trust_dev_v1/analysis/gate_evaluation.json`
+- `results/state_trust_dev_v1/analysis/paired_contrasts.csv`
+
+论文正文不再展开这些低收益探索；只在附录表中压缩记录，避免稀释主结论。
+
+## 16. Flappy Bird 证据路由残差实验（2026-12-02）
+
+新增独立 v3 开发实验，不再只调整 PPO epoch，而是保留原冻结 action head，
+用零初始化残差适配器承载 physics 版本更新：
+
+```text
+base seeds       = 20278801-20278803
+adaptation seeds = 20278901-20278903
+```
+
+基础策略全部通过能力门槛，baseline mean score 为 1.700、1.833、1.700。
+三种子结果：
+
+```text
+fixed physics mean             = 1.556
+decision residual physics mean = 1.489
+random residual physics mean   = 1.556
+
+fixed baseline retention       = 0.551
+decision baseline retention    = 1.000
+random baseline retention      = 1.000
+
+decision - random              = -0.067
+decision - fixed               = -0.067
+all frozen checks passed       = false
+```
+
+可保留的正向机制结论：
+
+> 零初始化任务残差头与冻结原策略头可以在不损失原环境能力的情况下，
+> 为变化后的环境提供独立更新容量。
+
+但本次不能解释成“决策证据无效”，因为运行后发现：
+
+- decision/random 的局部梯度步数分别为 `120 vs 100`、
+  `120 vs 120`、`80 vs 120`，未满足同预算要求；
+- decision 的局部教师目标一致率始终为 0，20 步 Adam 更新没有真正
+  将目标动作翻转到教师动作；
+- physics 决策翻转比例仅约 3%-7%，`unresolved_mass` 常为 68%-96%，
+  决策相关变化较稀疏。
+
+因此 v3 只能说明双头隔离解决了遗忘，当前局部校准实现未有效执行。
+不调残差宽度、学习率、局部步数、anchor 或目标阈值重报同一批结果，
+也不进入确认。Flappy Bird 足以诊断稳定性与可塑性矛盾，但不足以单独
+证明算法级优势。详细结果见 `FlappyBird证据路由开发报告_v3.md`。
+
+产物：
+
+- `实验协议_FlappyBird证据路由_v3.md`
+- `flappy_evidence_routing_v3.py`
+- `analyze_flappy_evidence_routing_v3.py`
+- `test_flappy_evidence_routing_v3.py`
+- `results/flappy_evidence_routing_v3/`
+
+模型目录 `.external/flappy_v3_evidence_models/` 和
+`.external/flappy_v3_evidence_adapt/` 不进入 Git。
+
+## 17. Flappy v4 与复杂环境探测（2026-12-02）
+
+v4 使用全新种子 `20279201-20279203` / `20279301-20279303`，在更强的
+Flappy `strong_a` 上固定每个 block 使用 32 个目标、200 步局部梯度。
+结果：
+
+```text
+fixed target mean             = 1.173
+decision residual target mean = 0.520
+random residual target mean   = 0.387
+
+decision - random             = +0.133
+95% CI                        = [-0.336, +0.603]
+decision - fixed              = -0.653
+baseline retention            = 1.000 for both residual methods
+exact local budget            = true
+all frozen checks passed      = false
+```
+
+decision 相对 random 有方向性正向信号，2/3 种子为正，局部教师一致率
+从约 0.807 提升到 0.901，但效应未达到冻结的 0.25 门槛，且仍显著慢于
+fixed。因此只能作为机制方向性证据，不进入确认，不写入论文主正向结论。
+详细结果见 `FlappyBird证据路由开发报告_v4.md`。
+
+复杂环境可行性探测也已完成：
+
+- BipedalWalker 30k/100k 的平均回报为 -62.47/-104.80，没有学会行走；
+- LunarLanderContinuous 100k 和 LunarLander discrete 200k 均未学会着陆；
+- 新增 32 状态、2 动作、4 上下文块的已知真值 `arena_protocol_32.json`；
+- 局部/全局奖励翻转恢复过快；
+- 纯 transition shift 有 headroom，但 oracle epoch 调度反而更差；
+- `hybrid_shift` 中 fixed 和 state-trust 均恢复至约 12.49/12.50，
+  无法拉开差距。
+
+因此“更大的环境”没有自动解决算法比较问题。不要继续在 BipedalWalker、
+LunarLander 或当前 32 状态 pilot 上追加调参。详细边界见
+`复杂环境可行性探测报告_v1.md`。
+
+新增代码与协议：
+
+- `实验协议_FlappyBird证据路由_v4.md`
+- `flappy_evidence_routing_v4.py`
+- `analyze_flappy_evidence_routing_v4.py`
+- `calibrate_flappy_versions_v4.py`
+- `bipedal_walker_probe.py`
+- `lunar_lander_probe.py`
+- `build_arena32_protocol.py`
+- `arena_protocol_32.json`
+- `test_larger_arena.py`
+
+## 18. Flappy v5 隔离完整任务策略（2026-12-02）
+
+为消除 v4 的残差头容量瓶颈，v5 使用全新种子
+`20279601-20279603` / `20279701-20279703`：
+
+- 冻结完整 baseline policy；
+- 从同一 checkpoint 复制完整 task policy；
+- task policy 执行与 fixed 相同的 PPO；
+- decision/random 再对完整 actor MLP + action head 做固定预算局部校准。
+
+结果：
+
+```text
+fixed mean                   = 1.140
+decision isolated mean       = 0.080
+random isolated mean         = 0.153
+
+fixed baseline retention     = 0.382
+decision baseline retention  = 1.000
+random baseline retention    = 1.000
+
+decision - random            = -0.073
+decision - fixed             = -1.060
+all frozen checks passed     = false
+```
+
+局部目标和梯度预算保持一致，decision 教师一致率从约 0.842 提高到 0.891，
+但两种局部方法都把 task policy 打坏。因此：
+
+- 完整 task-policy 副本可以精确保留 baseline；
+- 在完整 actor 上做短目标拟合会产生严重过拟合；
+- 本轮既不能证明 decision 目标优越，也不能作为干净负证据；
+- 高容量与强局部校准不能简单组合。
+
+不调 v5 学习率、步数、校准层或 anchor。下一步应拆成 v6 两个问题：
+先验证无局部校准的完整隔离 task policy 是否与 fixed 等价，再测试只作用于
+低秩/受限适配器的局部更新。详见 `FlappyBird隔离任务策略开发报告_v5.md`。
+
+## 19. Flappy v6 隔离策略与 rank-4 证据适配（2026-12-02）
+
+v6 使用全新种子 `20279801-20279803` / `20279901-20279903`，先为每个 seed
+训练一个共享 task checkpoint，再由 fixed、isolated、decision_lora、
+random_lora 共用。
+
+结果：
+
+```text
+fixed mean              = 0.667
+isolated mean           = 0.667
+decision_lora mean      = 0.487
+random_lora mean        = 0.687
+
+fixed baseline retention    = 0.750
+isolated baseline retention = 1.000
+decision baseline retention = 1.000
+random baseline retention   = 1.000
+
+decision - random = -0.200
+decision - fixed  = -0.180
+all frozen checks passed = false
+```
+
+clean positive mechanism:
+
+> 共用同一 task checkpoint 时，隔离 baseline 路由不改变任务成绩，
+> 同时把三个种子的 baseline 保留率从 fixed 的平均 0.750 提高到 1.000。
+
+rank-4 适配器避免了 v5 的全 actor 灾难性破坏，教师一致率也上升到平均
+约 0.917/最终轮约 0.958，但 decision 相对 random 只有 1/3 种子为正。
+因此当前不能声称决策冲突状态的局部优先级稳定优于随机状态。
+
+不调 v6 rank、学习率、步数、anchor 或目标数。可写入论文的结论只有
+“安全隔离与非劣适应”，决策优先级仍是边界/负结果。详见
+`FlappyBird低秩证据适配开发报告_v6.md`。
+
+## 20. Flappy v7 证据路由切换（2026-12-02）
+
+v7 使用全新种子 `20280401-20280403` / `20280501-20280503`，非平稳流为
+4 baseline blocks -> 4 `strong_a` blocks -> 4 baseline blocks。
+
+三种子最终 `strong_a` 平均成绩：
+
+```text
+base only         = 0.360
+fixed shared      = 0.400
+isolated oracle   = 0.893
+isolated decision = 0.407
+```
+
+baseline 最终保留率：
+
+```text
+fixed shared      = 0.988
+isolated oracle   = 1.000
+isolated decision = 1.000
+```
+
+fixed 在最后四个 baseline blocks 中重新适应了原环境，因此最终 baseline
+均值接近 1；真正损失的是重新适应 baseline 后对 `strong_a` 的任务能力。
+oracle 隔离同时保留两套策略。
+
+证据路由：
+
+```text
+switch positions:
+  20280501: [5, 7, 8, 9]
+  20280502: [5, 9]
+  20280503: [5, 9]
+
+entry delays   = [1, 1, 1]
+reversion delay = [0, 1, 1]
+pre-change task routes = 0
+```
+
+正向：
+
+- oracle 比 fixed 的 `strong_a` 高 0.493，baseline 保留率仍为 1.000；
+- 证据路由无变化前误切换，进入/退出延迟最多 1 block；
+- 多环境往返时，隔离路由明显减少任务能力挤出。
+
+失败：
+
+- decision 只达到 fixed 水平并明显低于 oracle；
+- seed 20280501 因证据短暂跌破 0.025 出现路由抖动；
+- v7 的门槛未通过，因为 fixed 最终 baseline 保留率没有低于 0.90，
+  且 decision 与 oracle 差距过大。
+
+不调 v7 阈值、block 长度或学习率。若继续，只能新建 v8，并预先冻结
+高进入阈值、低退出阈值、最少保持 block 数及完整因果路由链。详见
+`FlappyBird证据路由切换开发报告_v7.md`。
+
+## 21. Flappy v8 滞回路由开发实验（2026-12-02）
+
+v8 使用全新种子 `20280601-20280603` / `20280701-20280703`，固定：
+
+```text
+entry_threshold = 0.025
+exit_threshold = 0.015
+minimum_dwell_blocks = 2
+```
+
+非平稳流为 4 baseline -> 4 `strong_a` -> 4 baseline blocks。结果：
+
+```text
+base only target         = 0.380
+fixed shared target      = 0.447
+isolated oracle target   = 1.020
+isolated hysteresis target = 0.680
+
+fixed baseline retention = 1.015
+oracle baseline retention = 1.000
+hysteresis baseline retention = 1.000
+```
+
+三个种子的切换位置全部严格为 `[5, 9]`：
+
+- entry delay = 1 block；
+- reversion delay = 1 block；
+- pre-change task routes = 0；
+- switch count = 2；
+- 无路由抖动；
+- hysteresis 平均目标高于 fixed 0.233、高于 base-only 0.300。
+
+全部冻结开发门槛通过。这是当前游戏补充实验中最强的正向算法结果：
+
+> 滞回证据路由能在受控多版本往返流中稳定切换 base/task policy，
+> 保持原环境能力，并保留变化环境下的独立 task policy。
+
+该结果仅限开发阶段。下一步必须使用全新 10-seed 独立确认，且保持 v8
+阈值、dwell、PPO 预算和评价协议不变。不得复用 v8 种子做参数选择。
+详见 `FlappyBird滞回路由开发报告_v8.md`。
+
+## 22. Flappy v8 滞回路由 10-seed 独立确认（2026-12-02）
+
+使用全新确认种子 `20280801-20280810` / `20280901-20280910`，保持 v8
+全部参数不变。确认结果：
+
+```text
+base only target         = 0.324
+fixed shared target      = 0.304
+isolated oracle target   = 1.212
+isolated hysteresis target = 0.958
+
+hysteresis - base only   = +0.634
+95% CI                   = [0.314, 0.954]
+
+hysteresis - fixed       = +0.654
+95% CI                   = [0.312, 0.996]
+
+hysteresis - oracle      = -0.254
+95% CI                   = [-0.573, +0.065]
+
+base retention           = 1.000
+fixed retention          = 0.9996
+oracle retention         = 1.000
+hysteresis retention     = 1.000
+```
+
+逐 seed：
+
+```text
+hysteresis > base only = 10/10
+hysteresis >= fixed    = 10/10
+switch positions       = [5,9] for 10/10 seeds
+pre-change task routes = 0
+exactly two switches   = 10/10
+```
+
+全部预注册确认门槛通过。这是一个确认性的补充游戏结果，但仍受边界约束：
+证据使用受控 current-version teacher rules，不是未知变化类型的完整在线
+检测器，也不代表业务收益。
+
+该机制停止继续调参。下一步转入论文整合，将确认结果作为补充算法验证，
+与有限状态 CUSUM、PPO 非劣效和 KuaiRand 真实数据证据分开陈述。详见
+`FlappyBird滞回路由确认报告_v1.md`。

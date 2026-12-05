@@ -149,7 +149,14 @@ class NonStationaryArenaEnv:
 
     def phase_at(self, time_step: Optional[int] = None) -> str:
         time_step = self.global_step if time_step is None else int(time_step)
-        if self.scenario in {"stable", "reward_shift", "transition_shift", "global_flip", "local_flip"}:
+        if self.scenario in {
+            "stable",
+            "reward_shift",
+            "transition_shift",
+            "hybrid_shift",
+            "global_flip",
+            "local_flip",
+        }:
             return "base" if time_step < self.change_step else "updated"
         if time_step < self.change_step:
             return "base"
@@ -184,6 +191,15 @@ class NonStationaryArenaEnv:
             self._swap_rewards(rewards, self.protocol["local_flip_states"])
         elif self.scenario == "transition_shift":
             self._apply_transition_shift(transitions, self.protocol["transition_shift_states"])
+        elif self.scenario == "hybrid_shift":
+            self._swap_rewards(
+                rewards,
+                self.protocol["hybrid_shift_states"],
+            )
+            self._apply_transition_shift(
+                transitions,
+                self.protocol["hybrid_shift_states"],
+            )
         elif self.scenario == "gradual_flip":
             progress = self.progress_at(time_step)
             target = copy.deepcopy(rewards)

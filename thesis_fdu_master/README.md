@@ -51,14 +51,15 @@ xelatex -> biber -> xelatex -> xelatex
 ```text
 main.tex                 主文件
 setup.tex                模板选项、元数据和宏包
-references.bib           50 篇参考文献
+references.bib           51 篇参考文献
 contents/abstract.tex    中英文摘要
 contents/notation.tex    符号表
 contents/chapter1.tex    引言
 contents/chapter2.tex    相关工作
 contents/chapter3.tex    方法
-contents/chapter4.tex    有限状态机制验证
-contents/chapter5.tex    真实数据与开源游戏应用
+contents/chapter4.tex    数值实验：有限状态环境与开源游戏
+contents/chapter4_game.tex 开源游戏数值实验子文件
+contents/chapter5.tex    真实推荐数据应用
 contents/chapter6.tex    讨论、局限与结论
 contents/appendix.tex    附录 A--D
 figs/                    论文插图
@@ -67,6 +68,8 @@ figs/                    论文插图
 ## 结果口径
 
 - `decision` 的主要价值是价值非劣效下的 PPO 优化 epoch 控制；
+- 策略版本路由是受控游戏中的补充确认结果，不写成未知变化在线部署；
+- 开源游戏属于高保真数值实验，不归入真实数据应用章；
 - 不把 epoch 降幅写成 wall-clock 降幅；
 - 官方 KuaiRand-Pure 的证据只支持随机曝光下的动作排序结构变化；
 - 第三方 `salmon1802/KuaiRand` 必须写作第三方处理版；
